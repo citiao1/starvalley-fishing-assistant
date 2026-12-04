@@ -120,7 +120,7 @@ class DetectionTests(TestCase):
 class WorkerIntegrationTests(TestCase):
     def test_offline_worker_runs_real_onnx_and_preview_with_synthetic_capture(self):
         paths = AppPaths()
-        with tempfile.TemporaryDirectory(dir=paths.root / "build") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             paths.log_dir = Path(tmp)
             paths.log_file = paths.log_dir / "session.log"
             settings = AppSettings(preview_enabled=True, preview_only=True, onnx_provider="cpu", static_onnx=True)
