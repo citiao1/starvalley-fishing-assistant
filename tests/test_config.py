@@ -65,6 +65,17 @@ class SettingsMigrationTests(unittest.TestCase):
         self.assertEqual(settings.monitor_index, 0)
         self.assertEqual(settings.onnx_device_id, 16)
 
+    def test_retry_value_is_preserved_below_minimum_interval(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.make_paths(directory)
+            paths.settings_file.write_text(
+                json.dumps({"feed_min_interval_seconds": 0.80, "feed_retry_interval_seconds": 0.75}),
+                encoding="utf-8",
+            )
+            settings = load_settings(paths)
+        self.assertEqual(settings.feed_min_interval_seconds, 0.80)
+        self.assertEqual(settings.feed_retry_interval_seconds, 0.75)
+
     def test_legacy_performance_defaults_are_migrated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             paths = self.make_paths(directory)

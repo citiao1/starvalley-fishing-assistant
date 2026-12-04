@@ -670,10 +670,7 @@ class MainWindow(QMainWindow):
             bite_confirm_frames=self.bite_confirm.value(),
             feed_confirm_frames=self.feed_confirm.value(),
             feed_min_interval_seconds=self.feed_min_interval.value(),
-            feed_retry_interval_seconds=max(
-                self.feed_min_interval.value(),
-                self.feed_retry_interval.value(),
-            ),
+            feed_retry_interval_seconds=self.feed_retry_interval.value(),
             feed_input_failure_limit=self.feed_failure_limit.value(),
             inference_result_max_age_seconds=self.result_max_age.value(),
             inference_fps=self.inference_fps.value(),

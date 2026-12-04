@@ -44,6 +44,11 @@ class FeedStateMachineTests(unittest.TestCase):
         self.assertFalse(machine.observe("zero", 0.74).should_send)
         self.assertTrue(machine.observe("zero", 0.75).should_send)
 
+        machine = FeedStateMachine(confirm_frames=1, min_interval_seconds=0.80, retry_interval_seconds=0.75)
+        machine.mark_send(0.0, True)
+        self.assertFalse(machine.observe("zero", 0.75).should_send)
+        self.assertTrue(machine.observe("zero", 0.80).should_send)
+
     def test_failed_inputs_pause_after_limit(self) -> None:
         machine = self.make_machine()
         machine.observe("zero", 0.0)

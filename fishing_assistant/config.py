@@ -34,7 +34,7 @@ class AppSettings:
     bite_action_confidence: float = 0.65
     bite_confirm_frames: int = 1
     feed_confirm_frames: int = 3
-    feed_min_interval_seconds: float = 0.35
+    feed_min_interval_seconds: float = 0.80
     feed_retry_interval_seconds: float = 0.75
     feed_input_failure_limit: int = 3
     reel_cooldown_seconds: float = 1.5
@@ -187,16 +187,13 @@ def load_settings(paths: AppPaths) -> AppSettings:
         defaults["feed_min_interval_seconds"],
         0.2,
         1.0,
-        0.35,
+        AppSettings.feed_min_interval_seconds,
     )
-    defaults["feed_retry_interval_seconds"] = max(
-        defaults["feed_min_interval_seconds"],
-        _bounded_float(
-            defaults["feed_retry_interval_seconds"],
-            0.2,
-            3.0,
-            0.75,
-        ),
+    defaults["feed_retry_interval_seconds"] = _bounded_float(
+        defaults["feed_retry_interval_seconds"],
+        0.2,
+        3.0,
+        AppSettings.feed_retry_interval_seconds,
     )
     defaults["feed_input_failure_limit"] = _bounded_int(
         defaults["feed_input_failure_limit"],

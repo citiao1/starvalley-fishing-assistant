@@ -23,7 +23,7 @@ class FeedStateMachine:
     def __init__(
         self,
         confirm_frames: int = 3,
-        min_interval_seconds: float = 0.35,
+        min_interval_seconds: float = 0.80,
         retry_interval_seconds: float = 0.75,
         input_failure_limit: int = 3,
     ) -> None:

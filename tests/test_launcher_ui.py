@@ -36,6 +36,14 @@ class LauncherTests(TestCase):
         self.window.preview_enabled.click()
         self.assertFalse(shortcut.isChecked())
 
+    def test_saving_other_settings_preserves_feed_interval_values(self):
+        self.assertEqual(self.window.feed_min_interval.value(), 0.80)
+        self.assertEqual(self.window.feed_retry_interval.value(), 0.75)
+        self.window.preview_enabled.click()
+        saved = self.save.call_args.args[1]
+        self.assertEqual(saved.feed_min_interval_seconds, 0.80)
+        self.assertEqual(saved.feed_retry_interval_seconds, 0.75)
+
     def test_navigation_and_small_settings_layout(self):
         self.window.resize(900, 600)
         self.window.nav_buttons[3].click()
