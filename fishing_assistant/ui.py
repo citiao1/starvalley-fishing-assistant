@@ -352,11 +352,15 @@ class MainWindow(QMainWindow):
         video, left = card("游戏画面","monitor")
         tools = QHBoxLayout()
         tools.addWidget(self.preview_enabled)
+        self.preview_enabled.setToolTip("开启后使用游戏窗口 WGC，游戏失焦仍可监测；自动输入只在游戏前台执行。")
         tools.addStretch()
         calibrate = QPushButton("校准体力数字")
         calibrate.clicked.connect(self._calibrate_feed)
         tools.addWidget(calibrate)
         left.addLayout(tools)
+        note = label("开启预览后，切回助手仍可监测游戏；最小化游戏时暂停。", "muted")
+        note.setWordWrap(True)
+        left.addWidget(note)
         self.preview = label("实时预览已关闭", "preview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumSize(240,160)
@@ -424,10 +428,14 @@ class MainWindow(QMainWindow):
         capture = (("采集来源",self.capture_source),("采集后端",self.capture_backend),
                    ("采集显示器",self.monitor_index),("DXcam 首选显卡",self.capture_device_index),
                    ("采集频率 · FPS",self.capture_fps),("采集缓冲 · 帧",self.capture_buffer))
+        capture += (("HDR 兼容",self.capture_color_mode),("HDR 亮度 · %",self.hdr_brightness))
         model = (("推理后端",self.onnx_provider),("ONNX 首选设备",self.onnx_device_id),("输入尺寸 · px",self.yolo_imgsz),
                  ("推理频率 · FPS",self.inference_fps),("OpenCV 线程",self.opencv_threads),
                  ("ONNX 模型",self.static_onnx),("CUDA 加速",self.use_cuda))
         actions = (("收杆置信度",self.bite_action_confidence),("确认上钩 · 帧",self.bite_confirm),
+                   ("高级连点间隔 · ms",self.advanced_click_interval),
+                   ("高级检测位置",self.advanced_target),
+                   ("高级颜色策略",self.advanced_color_policy),
                    ("收杆冷却 · 秒",self.reel_cooldown),("确认红 0 · 帧",self.feed_confirm),
                    ("喂食间隔 · 秒",self.feed_min_interval),("喂食重试 · 秒",self.feed_retry_interval),
                    ("连续失败上限",self.feed_failure_limit),("输入方式",self.input_method))
@@ -449,6 +457,13 @@ class MainWindow(QMainWindow):
             else:
                 for switch in (self.preview_only,self.master,self.auto_reel,self.auto_feed):
                     side.addWidget(switch)
+                side.addWidget(self.advanced_reel)
+                self.advanced_note = label("白 / 黄长按，红色连点\n默认竿尾与鱼线联合识别，冲突需确认\n需开启自动收杆；仅支持 16:9 画面", "muted")
+                self.advanced_note.setWordWrap(True)
+                side.addWidget(self.advanced_note)
+                self.advanced_status = label("高级收杆：等待检测", "muted")
+                self.advanced_status.setWordWrap(True)
+                side.addWidget(self.advanced_status)
                 test_row = QHBoxLayout()
                 self.test_z_button = QPushButton("测试 Z")
                 self.test_click_button = QPushButton("测试左键")
@@ -473,7 +488,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_summary(self):
         self.footer.setText(f"模型  {self.paths.selected_model(self.settings)}\n日志  {self.paths.log_file}")
-        self.home_capture.setText(f"{self.capture_backend.currentText()}  ·  {self.settings.capture_fps:g} FPS")
+        capture_name = "窗口 WGC · 失焦监测" if self.settings.preview_enabled else self.capture_backend.currentText()
+        self.home_capture.setText(f"{capture_name}  ·  {self.settings.capture_fps:g} FPS")
         size = "448 × 768" if self.settings.static_onnx else f"{self.settings.yolo_imgsz} px"
         backend = self.onnx_provider.currentText() if self.settings.inference_backend == "onnx" else "PyTorch"
         self.home_model.setText(f"{backend}  ·  {size}")
@@ -491,10 +507,28 @@ class MainWindow(QMainWindow):
         self.master = Switch("允许自动输入")
         self.bite_detection = Switch("上钩检测")
         self.auto_reel = Switch("自动收杆（左键）")
+        self.advanced_reel = Switch("高级收杆")
+        self.advanced_reel.setToolTip("确认高级图标后固定长按 1.2 秒起竿，期间不因鱼线颜色或漏检中断；每轮一次。鱼线稳定识别 500ms 后锁定本轮大范围，忽略范围外候选。失焦、急停或采集过期仍立即松开。")
+        self.advanced_reel.toggled.connect(self._settings_changed)
+        self.advanced_target = ComboBox()
+        self.advanced_target.addItem("鱼线优先 + 竿尾补充（推荐）", "hybrid")
+        self.advanced_target.addItem("远处鱼线（对照）", "line")
+        self.advanced_target.currentIndexChanged.connect(self._settings_changed)
+        self.advanced_color_policy = ComboBox()
+        self.advanced_color_policy.addItem("只检测红线 · 默认长按", "red_only")
+        self.advanced_color_policy.addItem("三色判断 · 未知时松开", "three_color")
+        self.advanced_color_policy.setToolTip("红线模式：高级图标有效时默认长按，连续 2 帧红色转连点，连续 3 帧无红色恢复长按。红线漏检可能继续长按。")
+        self.advanced_color_policy.currentIndexChanged.connect(self._settings_changed)
+        self.advanced_click_interval = QSpinBox()
+        self.advanced_click_interval.setRange(50, 1000)
+        self.advanced_click_interval.setSingleStep(10)
+        self.advanced_click_interval.setToolTip("红线时两次按下左键之间的间隔；100 ms 为每秒约 10 次。更改自动保存。")
+        self.advanced_click_interval.valueChanged.connect(self._settings_changed)
         self.auto_feed = Switch("自动喂食（Z）")
         self.preview_only = Switch("仅识别模式")
         self.preview_enabled = Switch("显示实时预览")
-        self.pause_when_inactive = Switch("游戏失焦时暂停采集")
+        self.pause_when_inactive = Switch("关闭预览时，游戏失焦则暂停")
+        self.pause_when_inactive.setToolTip("实时预览开启时始终继续窗口监测；关闭预览后按此开关决定是否暂停。")
         for control in (self.master,self.bite_detection,self.auto_reel,self.auto_feed,self.preview_only,self.preview_enabled,self.pause_when_inactive):
             control.toggled.connect(self._settings_changed)
         self.confidence = QDoubleSpinBox()
@@ -538,6 +572,17 @@ class MainWindow(QMainWindow):
         self.capture_backend = ComboBox()
         for label, value in (("自动（窗口优先 WGC）", "auto"), ("窗口 WGC", "wgc"), ("DXcam", "dxcam"), ("MSS", "mss")):
             self.capture_backend.addItem(label, value)
+        self.capture_color_mode = ComboBox()
+        self.capture_color_mode.addItem("自动识别显示器 HDR（推荐）", "auto")
+        self.capture_color_mode.addItem("强制 HDR 浮点采集", "hdr")
+        self.capture_color_mode.addItem("SDR 原始采集（关闭修正）", "sdr")
+        self.capture_color_mode.setToolTip("HDR 使用浮点窗口采集和高光压缩；SDR 保留原画面。修改只影响助手，不更改系统或游戏 HDR。")
+        self.capture_color_mode.currentIndexChanged.connect(self._settings_changed)
+        self.hdr_brightness = QSpinBox()
+        self.hdr_brightness.setRange(50,150)
+        self.hdr_brightness.setSingleStep(5)
+        self.hdr_brightness.setToolTip("默认 100。仅影响 HDR 转换后的预览与识别画面。")
+        self.hdr_brightness.valueChanged.connect(self._settings_changed)
         self.monitor_index = DeviceBox()
         self.static_onnx = Switch("448×768 静态矩形")
         self.capture_source = ComboBox()
@@ -595,6 +640,10 @@ class MainWindow(QMainWindow):
         self.master.setChecked(self.settings.master_enabled)
         self.bite_detection.setChecked(self.settings.bite_detection_enabled)
         self.auto_reel.setChecked(self.settings.auto_reel_enabled)
+        self.advanced_reel.setChecked(self.settings.advanced_reel_enabled)
+        self.advanced_target.setCurrentIndex(max(0, self.advanced_target.findData(self.settings.advanced_reel_target)))
+        self.advanced_color_policy.setCurrentIndex(max(0,self.advanced_color_policy.findData(self.settings.advanced_reel_color_policy)))
+        self.advanced_click_interval.setValue(self.settings.advanced_reel_click_interval_ms)
         self.auto_feed.setChecked(self.settings.auto_feed_enabled)
         self.preview_only.setChecked(self.settings.preview_only)
         self.preview_enabled.setChecked(self.settings.preview_enabled)
@@ -613,6 +662,8 @@ class MainWindow(QMainWindow):
         self.capture_buffer.setValue(self.settings.capture_buffer)
         self._populate_monitors(self.settings.monitor_index)
         self.capture_backend.setCurrentIndex(self.capture_backend.findData(self.settings.capture_backend))
+        self.capture_color_mode.setCurrentIndex(max(0,self.capture_color_mode.findData(self.settings.capture_color_mode)))
+        self.hdr_brightness.setValue(self.settings.hdr_brightness)
         self.static_onnx.setChecked(self.settings.static_onnx)
         capture_index = self.capture_source.findData(self.settings.capture_source)
         self.capture_source.setCurrentIndex(max(0, capture_index))
@@ -661,6 +712,10 @@ class MainWindow(QMainWindow):
             master_enabled=self.master.isChecked(),
             bite_detection_enabled=self.bite_detection.isChecked(),
             auto_reel_enabled=self.auto_reel.isChecked(),
+            advanced_reel_enabled=self.advanced_reel.isChecked(),
+            advanced_reel_target=str(self.advanced_target.currentData()),
+            advanced_reel_color_policy=str(self.advanced_color_policy.currentData()),
+            advanced_reel_click_interval_ms=self.advanced_click_interval.value(),
             auto_feed_enabled=self.auto_feed.isChecked(),
             preview_only=self.preview_only.isChecked(),
             preview_enabled=self.preview_enabled.isChecked(),
@@ -678,6 +733,8 @@ class MainWindow(QMainWindow):
             capture_fps=self.capture_fps.value(),
             capture_buffer=self.capture_buffer.value(),
             capture_backend=str(self.capture_backend.currentData()),
+            capture_color_mode=str(self.capture_color_mode.currentData()),
+            hdr_brightness=self.hdr_brightness.value(),
             static_onnx=self.static_onnx.isChecked(),
             monitor_index=self.monitor_index.currentData(),
             capture_source=str(self.capture_source.currentData()),
@@ -820,6 +877,27 @@ class MainWindow(QMainWindow):
             f'(0={metrics["zero_score"]:.3f}, 非0={metrics["nonzero_score"]:.3f})'
         )
         self.status_value.setText(metrics["status"])
+        advanced = metrics.get("advanced_reel", {})
+        colors = {"white": "白线", "yellow": "黄线", "safe": "白/黄可长按", "red": "红色", "unknown": "颜色未知"}
+        if advanced.get("color_policy")=="red_only":colors["safe"]="未确认红线 · 默认长按"
+        states = {"hold": "长按", "tap": "连点", "confirm_hold": "确认长按", "idle": "已松开",
+                  "confirm_entry": "确认高级收杆", "lift": "固定起竿长按 · 1.2 秒"}
+        detail = (f"{colors.get(advanced.get('color'), '等待识别')} / "
+                  f"{states.get(advanced.get('state'), '已松开')}" if advanced.get("active")
+                  else f"等待高级图标 · 分数 {advanced.get('icon_score',0):.2f}")
+        self.advanced_status.setText(advanced.get("error") or
+            f"高级收杆：{detail} · {advanced.get('interval_ms', 100)} ms\n"
+            + ("鱼线对照模式" if advanced.get("target") == "line" else
+               f"竿尾定位 {advanced.get('rod_confidence', 0):.2f} · "
+               + {"hybrid_agree": "双方一致 · 采用鱼线", "hybrid_line": "优先鱼线", "rod_fallback": "竿尾补充",
+                  "red_line": "鱼线红色", "red_rod": "竿尾红色补充", "default_hold": "未确认红线，默认长按",
+                  "red_pending_clear": "红线短暂消失，等待恢复确认",
+                  "red_result_grace": "颜色计算短暂延迟，保持已确认的红线连点",
+                  "color_wait": "等待鱼线结果 · 高级图标独立确认",
+                  "conflict_wait": "冲突待确认", "await_evidence": "等待可靠结果", "rod_tail": "竿尾补充"}.get(advanced.get("source"), "等待"))
+            + (f"\n竿尾：{colors.get(advanced.get('rod_color'), '未知')} / "
+               f"鱼线：{colors.get(advanced.get('line_color'), '未知')}"
+               if advanced.get("target") == "hybrid" else ""))
         self.action_value.setText(metrics["last_action"])
         source = metrics["capture_source"]
         if source == "monitor":
@@ -845,6 +923,7 @@ class MainWindow(QMainWindow):
             f'{metrics["activity_state"]} / '
             f'{source} / '
             f'{capture_backend}'
+            + f" / {metrics.get('capture_color', 'SDR')}"
         )
         self.target_value.setText(
             f'{metrics["target_window"]} / {metrics["target_privilege"]} / '

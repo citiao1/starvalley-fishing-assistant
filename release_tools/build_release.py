@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "星湾自动钓鱼助手"
 
 
-def compile_setup(tag, portable, tmp, output):
+def compile_setup(tag, portable, tmp, output, smoke_dir=None):
     clean_settings = tmp / "settings.json"
     clean_settings.write_text('{"capture_backend":"dxcam"}\n', encoding="utf-8")
     receipt = tmp / "receipt.txt"
@@ -21,17 +21,20 @@ def compile_setup(tag, portable, tmp, output):
     if not Path(compiler).is_file():
         raise FileNotFoundError("请安装 Inno Setup 6.7.3 或更高版本，并用 INNO_ISCC 指定 ISCC.exe")
     file_version = ".".join((tag[1:].split(".") + ["0"] * 4)[:4])
-    subprocess.run([str(compiler), "/Qp", f"/O{output}", f"/DVersion={tag[1:]}",
+    args=[str(compiler), "/Qp", f"/O{output}", f"/DVersion={tag[1:]}",
                     f"/DFileVersion={file_version}",
                     f"/DPortable={portable}",
                     f"/DCleanSettings={clean_settings}", f"/DReceipt={receipt}",
-                    str(ROOT / "release_tools/Starbay.iss")], check=True)
+                    str(ROOT / "release_tools/Starbay.iss")]
+    if smoke_dir is not None:
+        args.insert(1,f"/DSmokeDir={smoke_dir}")
+    subprocess.run(args, check=True)
 
 
-def build(tag, setup_only=False):
+def build(tag, setup_only=False, portable_path=None):
     if not re.fullmatch(r"v\d+\.\d+(?:\.\d+)?", tag):
         raise ValueError("标签格式应为 v主版本.次版本 或 v主版本.次版本.修订号")
-    portable = ROOT / "发布版" / NAME
+    portable = Path(portable_path).resolve() if portable_path else ROOT / "发布版" / NAME
     exe = portable / (NAME + ".exe")
     releases = ROOT / "发布版/Release"
     releases.mkdir(exist_ok=True)
@@ -65,5 +68,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("tag")
     parser.add_argument("--setup-only", action="store_true", help="为已有版本目录重建单文件离线安装器")
+    parser.add_argument("--portable", type=Path, help="已完成验收的便携程序目录")
     args = parser.parse_args()
-    build(args.tag, args.setup_only)
+    build(args.tag, args.setup_only, args.portable)

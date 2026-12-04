@@ -6,3 +6,11 @@ dxcam==0.3.0
 PyInstaller>=6,<7
 pefile>=2024.8.26
 windows-capture==2.0.1; sys_platform == "win32"
+winrt-Windows.Graphics.Capture==3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics.Capture.Interop==3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics.DirectX.Direct3D11.Interop==3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation==3.2.1; sys_platform == "win32"
+winrt-Windows.Foundation.Collections==3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics==3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics.DirectX==3.2.1; sys_platform == "win32"
+winrt-Windows.Graphics.DirectX.Direct3D11==3.2.1; sys_platform == "win32"

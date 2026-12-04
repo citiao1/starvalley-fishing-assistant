@@ -20,6 +20,8 @@ from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 from PySide6.QtGui import QImage
 
 from .config import AppPaths, AppSettings
+from .display_color import DisplayColor, query_display_color
+from .advanced_reel import AdvancedReelRuntime
 from .feed_detector import FeedZeroDetector
 from .feed_region import pixel_region
 from .feed_state import FeedStateMachine
@@ -51,7 +53,35 @@ def _needs_frame_processing(settings: AppSettings) -> bool:
         settings.bite_detection_enabled
         or settings.auto_feed_enabled
         or settings.preview_enabled
+        or (settings.auto_reel_enabled and settings.advanced_reel_enabled)
     )
+
+
+def _capture_rate(settings: AppSettings) -> float:
+    # Advanced line transitions need fresh frames; YOLO keeps its own FPS limit.
+    return max(settings.capture_fps, 30.0) if (
+        settings.auto_reel_enabled and settings.advanced_reel_enabled
+    ) else settings.capture_fps
+
+
+def _capture_options(settings: AppSettings) -> dict:
+    # Desktop duplication includes covering windows. A live preview must stay
+    # bound to the game's HWND, including when this assistant owns focus.
+    return {
+        "capture_source": "game_window" if settings.preview_enabled else settings.capture_source,
+        "capture_backend": "wgc" if settings.preview_enabled else settings.capture_backend,
+        "capture_fps": _capture_rate(settings),
+        "capture_buffer": settings.capture_buffer,
+        "capture_device_index": settings.capture_device_index,
+        "capture_color_mode": settings.capture_color_mode,
+        "hdr_brightness": settings.hdr_brightness,
+    }
+
+
+def _pause_for_activity(settings: AppSettings, state: str) -> bool:
+    if state in {WINDOW_INVALID, GAME_MINIMIZED}:
+        return True
+    return state == GAME_INACTIVE and settings.pause_when_inactive and not settings.preview_enabled
 
 
 class BiteDetector:
@@ -158,6 +188,8 @@ class ScreenCapture:
         capture_buffer: int = 2,
         capture_device_index: int = 0,
         capture_backend: str = "auto",
+        capture_color_mode: str = "auto",
+        hdr_brightness: int = 100,
     ) -> None:
         self.monitor_index = monitor_index
         self.input_controller = input_controller
@@ -168,6 +200,14 @@ class ScreenCapture:
         self.capture_buffer = max(1, min(8, int(capture_buffer)))
         self.capture_device_index = max(0, int(capture_device_index))
         self.capture_backend = capture_backend
+        self.capture_color_mode = capture_color_mode
+        self.hdr_brightness = hdr_brightness
+        self._color_info = DisplayColor()
+        self._hdr_active = False
+        self._next_color_probe_at = 0.
+        self._last_color_hwnd = None
+        self._color_generation = 0
+        self._preferred_monitor_index = monitor_index
         self.actual_backend = ""
         self.actual_device = None
         self.actual_output = None
@@ -210,9 +250,13 @@ class ScreenCapture:
             self._apply_monitor_region(self.monitor_index, restart=False)
         else:
             self.backend_name = "等待游戏窗口"
+        self._preferred_monitor_index = self.monitor_index
 
     def resolve_target_region(self, info: TargetWindowInfo) -> bool:
-        if self.capture_source != "game_window":
+        self._refresh_color(info.hwnd)
+        if self.capture_source != "game_window" and not getattr(self, "_hdr_active", False):
+            if self._region_kind == "game_window":
+                return self._apply_monitor_region(self._preferred_monitor_index, restart=self._started)
             return self._screen_region is not None
         rect = info.client_rect
         if (
@@ -315,7 +359,7 @@ class ScreenCapture:
         left, top, right, bottom = screen_region
         if right - left < 16 or bottom - top < 16:
             return False
-        key = (kind, hwnd, monitor_index, left, top, right, bottom)
+        key = (kind, hwnd, monitor_index, left, top, right, bottom, getattr(self, "_color_generation", 0))
         changed = key != self._region_key
         self._region_key = key
         self._region_kind = kind
@@ -334,7 +378,7 @@ class ScreenCapture:
         return changed
 
     def _clear_target_region(self) -> None:
-        if self.capture_source != "game_window":
+        if self.capture_source != "game_window" and not getattr(self, "_hdr_active", False):
             return
         self._stop_dxcam()
         self._started = False
@@ -345,12 +389,29 @@ class ScreenCapture:
         self._mss_region = None
         self.backend_name = "等待游戏窗口"
 
+    def _refresh_color(self, hwnd):
+        # Legacy lightweight capture fixtures have no color pipeline configured.
+        if not hasattr(self, "capture_color_mode"):
+            return
+        now = time.monotonic()
+        if now < self._next_color_probe_at and hwnd == self._last_color_hwnd:
+            return
+        self._next_color_probe_at, self._last_color_hwnd = now + 1., hwnd
+        info = query_display_color(hwnd)
+        active = self.capture_color_mode == "hdr" or (self.capture_color_mode == "auto" and info.hdr_enabled)
+        signature = (active, info.white_nits if active else None)
+        previous = (self._hdr_active, self._color_info.white_nits if self._hdr_active else None)
+        self._color_info, self._hdr_active = info, active
+        if signature != previous:
+            self._color_generation += 1
+            self.pause()
+
     def _start_backend(self) -> None:
         from .window_capture import WindowCapture
 
         self.backend_error = ""
         self.actual_device = self.actual_output = None
-        requested = self.capture_backend
+        requested = "wgc" if self._hdr_active else self.capture_backend
         if requested == "auto":
             choices = ["wgc", "dxcam", "mss"] if self._window_hwnd else ["dxcam", "mss"]
         else:
@@ -361,7 +422,9 @@ class ScreenCapture:
                 if backend == "wgc":
                     if not self._window_hwnd:
                         raise ValueError("WGC 需要游戏窗口客户区")
-                    self._wgc = WindowCapture(self._window_hwnd, self._screen_region, self.capture_fps)
+                    self._wgc = WindowCapture(self._window_hwnd, self._screen_region, self.capture_fps,
+                        color_mode="hdr" if self._hdr_active else "sdr",
+                        hdr_brightness=self.hdr_brightness, display_color=self._color_info)
                 elif backend == "dxcam":
                     self._start_dxcam()
                 self.actual_backend = backend
@@ -433,7 +496,7 @@ class ScreenCapture:
             if self._dxcam is not None:
                 return self._dxcam.grab(copy=False)
         except Exception as exc:
-            if self.capture_backend != "auto":
+            if self.capture_backend != "auto" or self._hdr_active:
                 raise
             self._stop_dxcam()
             self.actual_backend = "mss"
@@ -441,6 +504,12 @@ class ScreenCapture:
             self.backend_name = f"mss ({self._region_kind})"
             self.backend_error = f"采集失败，切换 MSS: {exc}"
         return np.asarray(self._mss.grab(self._mss_region), dtype=np.uint8)[:, :, :3]
+
+    @property
+    def color_description(self) -> str:
+        if self._wgc is not None:
+            return self._wgc.color_description
+        return "SDR BGRA8"
 
     @property
     def size(self) -> tuple[int, int]:
@@ -521,6 +590,7 @@ class DetectionWorker(QObject):
         self._bite: BiteDetector | None = None
         self._feed: FeedZeroDetector | None = None
         self._input = WindowsInputController()
+        self._advanced = AdvancedReelRuntime(self._input, paths.resources / "templates")
         self._logger = SessionLogger(paths.log_file)
         self._bite_streak = 0
         self._feed_state = FeedStateMachine(
@@ -588,6 +658,7 @@ class DetectionWorker(QObject):
         # after an in-flight inference future has completed.
         with self._settings_lock:
             self._pending_settings = replace(settings)
+        self._advanced.suspend()
 
     def _apply_pending_settings_if_idle(self) -> None:
         if self._inference_future is not None:
@@ -618,6 +689,11 @@ class DetectionWorker(QObject):
                 "capture_fps",
                 "capture_buffer",
                 "capture_device_index",
+                "auto_reel_enabled",
+                "advanced_reel_enabled",
+                "preview_enabled",
+                "capture_color_mode",
+                "hdr_brightness",
             )
         )
         if capture_changed and self._capture is not None:
@@ -625,17 +701,13 @@ class DetectionWorker(QObject):
             self._capture = ScreenCapture(
                 settings.monitor_index,
                 self._input,
-                capture_source=settings.capture_source,
-                capture_fps=settings.capture_fps,
-                capture_buffer=settings.capture_buffer,
-                capture_device_index=settings.capture_device_index,
-                capture_backend=settings.capture_backend,
+                **_capture_options(settings),
             )
             self._capture.prepare()
             self._log(
                 "info",
                 f"屏幕采集配置已更新: {self._capture.backend_name} / "
-                f"source={settings.capture_source} / "
+                f"source={self._capture.capture_source} / "
                 f"target_fps={settings.capture_fps} / "
                 f"buffer={settings.capture_buffer}",
                 force=True,
@@ -719,6 +791,35 @@ class DetectionWorker(QObject):
             return
         self.test_input(action)
 
+    def _sync_advanced(self):
+        self._advanced.configure(
+            enabled=self.settings.advanced_reel_enabled and self.settings.auto_reel_enabled,
+            allowed=(self.settings.master_enabled and not self.settings.preview_only
+                     and self._activity_state == GAME_ACTIVE
+                     and self._pending_settings is None and not self._stop_event.is_set()),
+            interval_ms=self.settings.advanced_reel_click_interval_ms,
+            target=self.settings.advanced_reel_target,
+            color_policy=self.settings.advanced_reel_color_policy,
+            method=self.settings.input_method,
+        )
+        self._drain_advanced_events()
+
+    def _drain_advanced_events(self):
+        events=self._advanced.drain_events()
+        if isinstance(events,list):
+            for level,message in events:self._log(level,message,force=True)
+
+    def _wait_for_preview_capture(self, exc: Exception) -> None:
+        # Never replace a failed HWND capture with a desktop screenshot: it
+        # could contain the assistant or another app covering the game.
+        self._advanced.suspend()
+        self._submitted_region = None
+        self._capture.pause()
+        self._set_status("实时监测等待游戏窗口画面（输入已暂停）")
+        self._log("warning", f"窗口 WGC 采集暂不可用，稍后重试：{exc}")
+        self._emit_metrics(None)
+        self._stop_event.wait(.5)
+
     @Slot(str)
     def test_input(self, action: str) -> None:
         if self.settings.preview_only:
@@ -755,6 +856,7 @@ class DetectionWorker(QObject):
             thread_name_prefix="fishing-inference",
         )
         try:
+            self._advanced.start()
             self._preview_started_at = time.perf_counter()
             self._last_metrics_at = 0.0
             self._next_preview_at = 0.0
@@ -775,23 +877,16 @@ class DetectionWorker(QObject):
             self._capture = ScreenCapture(
                 self.settings.monitor_index,
                 self._input,
-                capture_source=self.settings.capture_source,
-                capture_fps=self.settings.capture_fps,
-                capture_buffer=self.settings.capture_buffer,
-                capture_device_index=self.settings.capture_device_index,
-                capture_backend=self.settings.capture_backend,
+                **_capture_options(self.settings),
             )
             self._capture.prepare()
             target_started = time.perf_counter()
             target_info = self._input.refresh_target(force=True)
             target_resolve_ms = (time.perf_counter() - target_started) * 1000
-            if self.settings.capture_source == "game_window":
-                target_ready = self._capture.resolve_target_region(target_info)
-            else:
-                target_ready = self._capture.size != (0, 0)
+            target_ready = self._capture.resolve_target_region(target_info)
             self._log(
                 "info",
-                f"采集区域已准备: source={self.settings.capture_source} / "
+                f"采集区域已准备: source={self._capture.capture_source} / "
                 f"ready={target_ready} / size={self._capture.size} / "
                 f"target_resolve_ms={target_resolve_ms:.1f}",
                 force=True,
@@ -799,7 +894,7 @@ class DetectionWorker(QObject):
             self._log(
                 "info",
                 f"屏幕采集后端: {self._capture.backend_name} / "
-                f"source={self.settings.capture_source} / "
+                f"source={self._capture.capture_source} / "
                 f"target_fps={self.settings.capture_fps} / "
                 f"buffer={self.settings.capture_buffer} / "
                 f"device={self._capture.capture_device}",
@@ -875,7 +970,7 @@ class DetectionWorker(QObject):
             self._log("info", "OpenCV 红色数字检测器已加载", force=True)
             self._log(
                 "info",
-                f"屏幕采集等待前台启动: ready={target_ready} / "
+                f"屏幕采集准备完成: ready={target_ready} / "
                 f"total_startup_ms={(time.perf_counter() - startup_started) * 1000:.1f}",
                 force=True,
             )
@@ -893,6 +988,7 @@ class DetectionWorker(QObject):
             while not self._stop_event.is_set():
                 loop_now = time.monotonic()
                 self.service_controls()
+                self._sync_advanced()
                 if not _needs_frame_processing(self.settings):
                     if self._capture.is_started:
                         self._capture.pause()
@@ -902,6 +998,7 @@ class DetectionWorker(QObject):
                     continue
                 target_info = self._input.refresh_target()
                 self._update_activity_state(target_info)
+                self._sync_advanced()
                 if target_info.description != self._last_window_description:
                     self._last_window_description = target_info.description
                     if target_info.valid:
@@ -911,10 +1008,9 @@ class DetectionWorker(QObject):
                             force=True,
                         )
                 self._capture.update_window(target_info)
-                if (
-                    self.settings.pause_when_inactive
-                    and self._activity_state != GAME_ACTIVE
-                ):
+                if _pause_for_activity(self.settings, self._activity_state):
+                    if self._activity_state == GAME_INACTIVE:
+                        self._set_status("游戏失焦且预览已关闭：采集已暂停")
                     self._capture.suspend_delivery(True)
                     self._submitted_region = None
                     if inactive_since is None:
@@ -933,7 +1029,14 @@ class DetectionWorker(QObject):
                 inactive_since = None
                 capture_was_started = self._capture.is_started
                 capture_started = time.perf_counter()
-                if not self._capture.start():
+                try:
+                    capture_ready = self._capture.start()
+                except Exception as exc:
+                    if not self.settings.preview_enabled and not self._capture._hdr_active:
+                        raise
+                    self._wait_for_preview_capture(exc)
+                    continue
+                if not capture_ready:
                     self._emit_metrics(None)
                     time.sleep(0.10)
                     continue
@@ -954,7 +1057,13 @@ class DetectionWorker(QObject):
                 started = time.perf_counter()
                 capture_started = time.perf_counter()
                 previous_backend = self._capture.actual_backend
-                frame = self._capture.grab()
+                try:
+                    frame = self._capture.grab()
+                except Exception as exc:
+                    if not self.settings.preview_enabled and not self._capture._hdr_active:
+                        raise
+                    self._wait_for_preview_capture(exc)
+                    continue
                 if previous_backend != self._capture.actual_backend:
                     self._log("warning", self._capture.backend_error, force=True)
                 capture_ms = (time.perf_counter() - capture_started) * 1000
@@ -988,7 +1097,7 @@ class DetectionWorker(QObject):
 
                 if frame is None:
                     self._emit_metrics(None)
-                    time.sleep(1.0 / self.settings.capture_fps)
+                    time.sleep(1.0 / _capture_rate(self.settings))
                     continue
                 if self._capture_frames == 0:
                     self._log(
@@ -1001,6 +1110,7 @@ class DetectionWorker(QObject):
                 self._timing_samples["capture_ms"].append(self._last_capture_ms)
                 self._capture_frames += 1
                 self._capture_times.append(time.monotonic())
+                self._advanced.submit(frame, acquired_at)
 
                 inference_interval = 1.0 / max(1.0, self.settings.inference_fps)
                 preview_interval = 1.0 / max(
@@ -1084,11 +1194,13 @@ class DetectionWorker(QObject):
                 self._emit_metrics(frame)
                 del frame
                 elapsed = time.perf_counter() - started
-                time.sleep(max(0.0, 1.0 / self.settings.capture_fps - elapsed))
+                time.sleep(max(0.0, 1.0 / _capture_rate(self.settings) - elapsed))
         except Exception as exc:
             self._set_status("运行错误")
             self._log("error", f"{type(exc).__name__}: {exc}", force=True)
         finally:
+            self._advanced.close()
+            self._drain_advanced_events()
             if self._capture is not None:
                 self._capture.close()
             if self._executor is not None:
@@ -1126,6 +1238,7 @@ class DetectionWorker(QObject):
 
     def request_stop(self) -> None:
         self._stop_event.set()
+        self._advanced.suspend()
 
     def request_emergency_stop(self) -> None:
         self._emergency_requested.set()
@@ -1207,9 +1320,17 @@ class DetectionWorker(QObject):
         if state == self._activity_state:
             return
         self._activity_state = state
+        # Do not act on an inference submitted under the previous focus state.
+        self._submitted_region = None
+        self._bite_streak = 0
+        self._feed_state.zero_streak = 0
+        if state != GAME_ACTIVE:
+            self._advanced.suspend()
         messages = {
-            GAME_ACTIVE: "游戏窗口已在前台，恢复采集和推理",
-            GAME_INACTIVE: "游戏窗口不在前台，暂停高耗时采集和推理",
+            GAME_ACTIVE: "游戏窗口已在前台，继续采集和识别",
+            GAME_INACTIVE: ("游戏失焦：继续实时监测，自动输入已暂停"
+                            if not _pause_for_activity(self.settings, state)
+                            else "游戏窗口不在前台，暂停采集和推理"),
             GAME_MINIMIZED: "游戏窗口已最小化，暂停采集和推理",
             WINDOW_INVALID: "未找到有效的 PetitPlanet.exe 窗口，暂停采集和推理",
         }
@@ -1247,6 +1368,21 @@ class DetectionWorker(QObject):
         if self._last_result_age_ms > self.settings.inference_result_max_age_seconds * 1000:
             self._stale_action_skips += 1
             self._set_status(f"结果过期，跳过动作 ({self._last_result_age_ms:.0f} ms)")
+            return
+
+        if self._advanced.busy:
+            # The minigame owns mouse input; suppress ordinary clicks and feeding.
+            self._bite_event_handled = True
+            self._bite_streak = 0
+            self._feed_state.reset()
+            state = self._advanced.snapshot()
+            colors = {"white": "白", "yellow": "黄", "safe": "白/黄", "red": "红", "unknown": "未知"}
+            if state.get("color_policy")=="red_only":colors["safe"]="未确认红"
+            mode = {"hold": "长按", "tap": "连点", "confirm_hold": "确认长按", "idle": "已松开",
+                    "confirm_entry": "确认高级收杆", "lift": "起竿长按 · 1.2 秒"}
+            prefix = "后台监测（输入暂停） · " if self._activity_state == GAME_INACTIVE else ""
+            self._set_status(prefix + f"高级收杆：{colors.get(state.get('color'), '未知')}线 / "
+                             + mode.get(state.get('state'), "等待状态更新"))
             return
 
         if bite_boxes:
@@ -1291,6 +1427,7 @@ class DetectionWorker(QObject):
             ):
                 reel_considered = True
                 if self._input.left_click(self.settings.input_method):
+                    self._advanced.note_normal_reel()
                     self._next_reel_at = now + self.settings.reel_cooldown_seconds
                     self._last_action = f"{time.strftime('%H:%M:%S')} 左键收杆"
                     action_status = "已收杆，进入冷却"
@@ -1351,6 +1488,8 @@ class DetectionWorker(QObject):
         elif not self.settings.master_enabled:
             action_status = "总开关关闭"
 
+        if self._activity_state == GAME_INACTIVE:
+            action_status = f"后台监测（输入暂停）：{action_status}"
         self._set_status(action_status)
 
     def _emit_metrics(self, frame: np.ndarray | None) -> None:
@@ -1380,6 +1519,7 @@ class DetectionWorker(QObject):
                 "actual_monitor": self._capture.monitor_index if self._capture else None,
                 "actual_capture_adapter": self._capture.actual_device if self._capture else None,
                 "capture_backend": self._capture.backend_name if self._capture else "未知",
+                "capture_color": self._capture.color_description if self._capture else "等待采集",
                 "capture_source": (
                     self._capture.region_name if self._capture else "未知"
                 ),
@@ -1418,6 +1558,7 @@ class DetectionWorker(QObject):
                 "target_foreground": self._input.target_is_foreground,
                 "input_result": self._input.last_result,
                 "feed_state": self._feed_state.state,
+                "advanced_reel": self._advanced.snapshot(),
                 "onnx_input": getattr(self._bite, "input_shape", ()),
                 "onnx_device": getattr(self._bite, "device", "未知"),
                 "onnx_device_id": getattr(self._bite, "device_id", 0),
@@ -1452,6 +1593,35 @@ class DetectionWorker(QObject):
         scale = min(width / frame.shape[1], height / frame.shape[0])
         size = (max(1, round(frame.shape[1] * scale)), max(1, round(frame.shape[0] * scale)))
         annotated = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR) if size != (frame.shape[1], frame.shape[0]) else frame.copy()
+
+        advanced = self._advanced.snapshot()
+        if advanced["active"]:
+            sx,sy=annotated.shape[1]/1280,annotated.shape[0]/720
+            if advanced.get("line_region"):
+                x1,y1,x2,y2=advanced["line_region"]
+                corner=(round(x1*sx),round(y1*sy))
+                cv2.rectangle(annotated,corner,(round(x2*sx),round(y2*sy)),(255,200,60),1)
+                cv2.putText(annotated,"LINE LOCK",(corner[0]+4,corner[1]+15),cv2.FONT_HERSHEY_SIMPLEX,.42,(255,200,60),1)
+            if advanced.get("tip"):
+                x,y=advanced["tip"];cv2.circle(annotated,(round(x*sx),round(y*sy)),4,(200,70,255),2)
+            if advanced.get("secondary_line") and advanced["secondary_line"] != advanced["line"]:
+                x1, y1, x2, y2 = advanced["secondary_line"]
+                sx, sy = annotated.shape[1] / 1280, annotated.shape[0] / 720
+                cv2.line(annotated, (round(x1*sx), round(y1*sy)),
+                         (round(x2*sx), round(y2*sy)), (255, 180, 70), 1)
+            if advanced.get("region"):
+                x1, y1, x2, y2 = advanced["region"]
+                sx, sy = annotated.shape[1] / 1280, annotated.shape[0] / 720
+                cv2.rectangle(annotated, (round(x1*sx), round(y1*sy)),
+                              (round(x2*sx), round(y2*sy)), (0, 220, 255), 2)
+            if advanced["line"]:
+                x1, y1, x2, y2 = advanced.get("display_line") or advanced["line"]
+                sx, sy = annotated.shape[1] / 1280, annotated.shape[0] / 720
+                cv2.line(annotated, (round(x1*sx), round(y1*sy)),
+                         (round(x2*sx), round(y2*sy)), (0, 255, 0), 2)
+            cv2.putText(annotated, f"ADV {advanced['source']} {advanced['color']} / {advanced['state']} / "
+                        f"{advanced['interval_ms']}ms", (12, 24),
+                        cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 255, 255), 2)
 
         scale_x = annotated.shape[1] / frame.shape[1]
         scale_y = annotated.shape[0] / frame.shape[0]

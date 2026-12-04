@@ -19,7 +19,8 @@ SetupIconFile=..\assets\app_icon.ico
 UninstallDisplayIcon={app}\v{#Version}\{#Bin}
 OutputBaseFilename=Starbay-Fishing-Setup
 UsePreviousTasks=no
-CloseApplications=no
+CloseApplications=yes
+RestartApplications=no
 #ifdef SmokeDir
 CreateUninstallRegKey=no
 Uninstallable=no
@@ -62,6 +63,39 @@ Filename: "ms-settings:windowsupdate"; Description: "打开 Windows 更新"; Fla
 
 [Code]
 #include "Prerequisites.iss"
+
+function IsAssistantDir(const Dir: String): Boolean;
+begin
+  Result := FileExists(AddBackslash(Dir) + '{#Bin}');
+end;
+
+function NormalizeInstallRoot(Dir: String): String;
+var
+  Version: Int64;
+  Leaf: String;
+begin
+  Dir := RemoveBackslashUnlessRoot(Dir);
+  Leaf := ExtractFileName(Dir);
+  if (Length(Leaf) > 1) and (Copy(Leaf, 1, 1) = 'v') and
+     StrToVersion(Copy(Leaf, 2, Length(Leaf)), Version) and
+     IsAssistantDir(Dir) then
+    Dir := ExtractFileDir(Dir);
+  Result := Dir;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  if CurPageID = wpSelectDir then
+    WizardForm.DirEdit.Text := NormalizeInstallRoot(WizardDirValue);
+  Result := True;
+end;
+
+procedure InitializeWizard;
+begin
+  { Applies to silent /DIR as well as an interactive directory selection. }
+  WizardForm.DirEdit.Text := NormalizeInstallRoot(WizardDirValue);
+end;
+
 function PreviousSettings(Param: String): String;
 var
   Dir, Candidate: String;
@@ -77,10 +111,9 @@ begin
       repeat
         Candidate := Dir + Entry.Name + '\app_data\settings.json';
         if StrToVersion(Copy(Entry.Name, 2, Length(Entry.Name)), Found) and
-           ((Found < Current) or
-            (('{#Version}' = '0.1') and ((Entry.Name = 'v1.2.0') or (Entry.Name = 'v1.2.1')))) and
+           (Found < Current) and
            (Found > Best) and FileExists(Candidate) and
-           FileExists(Dir + Entry.Name + '\.starbay-release') then begin
+           (FileExists(Dir + Entry.Name + '\.starbay-release') or IsAssistantDir(Dir + Entry.Name)) then begin
           Best := Found;
           Result := Candidate;
         end;
@@ -89,6 +122,18 @@ begin
       FindClose(Entry);
     end;
   end;
+  { Older unversioned portable installs keep settings beside the executable. }
+  if (Result = '') and IsAssistantDir(Dir) and
+     FileExists(Dir + 'app_data\settings.json') then
+    Result := Dir + 'app_data\settings.json';
+  { The early UI test packages predate the version renumbering. Prefer a
+    normal v0.x install above these legacy directories. }
+  if (Result = '') and FileExists(Dir + 'v1.2.1\.starbay-release') and
+     FileExists(Dir + 'v1.2.1\app_data\settings.json') then
+    Result := Dir + 'v1.2.1\app_data\settings.json';
+  if (Result = '') and FileExists(Dir + 'v1.2.0\.starbay-release') and
+     FileExists(Dir + 'v1.2.0\app_data\settings.json') then
+    Result := Dir + 'v1.2.0\app_data\settings.json';
 end;
 
 function HavePreviousSettings: Boolean;
