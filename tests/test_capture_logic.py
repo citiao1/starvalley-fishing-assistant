@@ -103,7 +103,7 @@ class CaptureLogicTests(unittest.TestCase):
         capture._screen_region = None
         capture._mss_region = None
         capture._region_key = None
-        capture._start_dxcam = lambda: (_ for _ in ()).throw(
+        capture._start_backend = lambda: (_ for _ in ()).throw(
             AssertionError("DXcam must not start while resolving the window")
         )
         info = TargetWindowInfo(
@@ -162,7 +162,7 @@ class CaptureLogicTests(unittest.TestCase):
         def fake_start_dxcam() -> None:
             calls.append(1)
 
-        capture._start_dxcam = fake_start_dxcam
+        capture._start_backend = fake_start_dxcam
 
         self.assertTrue(capture.start())
         self.assertTrue(capture.start())

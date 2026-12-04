@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import os
 import hashlib
 import statistics
@@ -32,9 +33,12 @@ class OnnxBiteDetector:
         self.execution_provider = execution_provider
         self.device_id = max(0, int(device_id))
         self.session: Any = None
+        self.frame_size = (1920, 1080)
+        self.requested_device_id = self.device_id
         self.input_name = ""
         self.device = "cpu"
         self._dll_handles: list[Any] = []
+        self.last_input_shape = ()
         self.last_timing: dict[str, float] = {}
         self.input_shape: tuple[Any, ...] = ()
         self.output_shapes: list[tuple[Any, ...]] = []
@@ -89,6 +93,8 @@ class OnnxBiteDetector:
         candidates: list[tuple[OnnxBiteDetector, float]] = []
         requested_device_id = self.device_id
         self.auto_selection_note = ""
+        width, height = self.benchmark_frame_size()
+        frame = np.random.default_rng(20261004).integers(0, 256, (height, width, 3), dtype=np.uint8)
         for provider, device_id in (
             ("directml", requested_device_id),
             ("cpu", 0),
@@ -102,11 +108,12 @@ class OnnxBiteDetector:
                 execution_provider=provider,
                 device_id=device_id,
             )
+            candidate.frame_size = self.frame_size
             try:
                 candidate.load()
                 candidate.warmup()
                 samples = [
-                    candidate._benchmark_session()
+                    candidate._benchmark_session(frame)
                     for _ in range(3)
                 ]
                 candidates.append((candidate, statistics.median(samples)))
@@ -147,6 +154,7 @@ class OnnxBiteDetector:
             if candidate is not selected:
                 candidate.session = None
 
+        gc.collect()
         self.session = selected.session
         self.input_name = selected.input_name
         self.input_shape = selected.input_shape
@@ -177,7 +185,9 @@ class OnnxBiteDetector:
                 if path_text not in self._dll_paths:
                     self._dll_handles.append(os.add_dll_directory(path_text))
                     self._dll_paths.add(path_text)
-            os.environ["PATH"] = f"{path}{os.pathsep}{os.environ.get('PATH', '')}"
+            existing = os.environ.get("PATH", "").split(os.pathsep)
+            if path.is_dir() and os.path.normcase(str(path)) not in {os.path.normcase(p) for p in existing}:
+                os.environ["PATH"] = os.pathsep.join([str(path), *existing])
 
         provider_name = {
             "cuda": "CUDAExecutionProvider",
@@ -204,6 +214,9 @@ class OnnxBiteDetector:
         session_options.intra_op_num_threads = 1
         session_options.inter_op_num_threads = 1
         session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        session_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        if provider_name == "DmlExecutionProvider":
+            session_options.enable_mem_pattern = False
         new_session = ort.InferenceSession(
             str(self.model_path),
             sess_options=session_options,
@@ -263,35 +276,34 @@ class OnnxBiteDetector:
             self.execution_provider,
             self.device_id,
         )
-        previous_requested_provider = self.execution_provider
-        previous_effective_provider = previous_requested_provider
         self.confidence = confidence
         self.image_size = int(image_size)
         self.use_cuda = use_cuda
         self.execution_provider = execution_provider
-        self.device_id = max(0, int(device_id))
-        current_provider = self.execution_provider
-        if (
-            self.session is None
-            or current_provider != previous_effective_provider
-            or self.device_id != previous_device[3]
-        ):
-            try:
-                if current_provider == "auto":
+        requested_id = max(0, int(device_id))
+        rebuild = (
+            self.session is None or execution_provider != previous_values[3]
+            or requested_id != self.requested_device_id
+            or (execution_provider == "cuda" and use_cuda != previous_values[1])
+        )
+        old_session = (self.session, self.input_name, self.input_shape, self.output_shapes)
+        try:
+            if rebuild:
+                self.device_id = requested_id
+                if execution_provider == "auto":
                     self._load_auto()
                 else:
                     self._open_session()
-            except Exception as exc:
-                (
-                    self.confidence,
-                    self.use_cuda,
-                    self.image_size,
-                    self.execution_provider,
-                    self.device_id,
-                    self.device,
-                ) = previous_values
-                self.last_error = f"{type(exc).__name__}: {exc}"
-                return False
+            if rebuild or self.image_size != previous_values[2]:
+                self.warmup()
+        except Exception as exc:
+            (self.confidence, self.use_cuda, self.image_size, self.execution_provider,
+             self.device_id, self.device) = previous_values
+            self.session, self.input_name, self.input_shape, self.output_shapes = old_session
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return False
+        self.requested_device_id = requested_id
+        self.last_error = ""
         return (
             self.device,
             self.image_size,
@@ -299,17 +311,12 @@ class OnnxBiteDetector:
             self.device_id,
         ) != previous_device
 
-    def _benchmark_session(self) -> float:
-        # A zero tensor can make DirectML look artificially fast because it
-        # exercises a different cache path than a real captured frame.
-        rows, columns = 1152, 2048
-        rng = np.random.default_rng(20261004)
-        frame = rng.integers(
-            0,
-            256,
-            size=(rows, columns, 3),
-            dtype=np.uint8,
-        )
+    def benchmark_frame_size(self) -> tuple[int, int]:
+        width, height = self.frame_size
+        scaled_width = min(self.image_size, width)
+        return scaled_width, max(1, round(scaled_width * height / width))
+
+    def _benchmark_session(self, frame: np.ndarray) -> float:
         started = time.perf_counter()
         self.detect(frame)
         return (time.perf_counter() - started) * 1000
@@ -317,7 +324,9 @@ class OnnxBiteDetector:
     def warmup(self) -> float:
         if self.session is None:
             return 0.0
-        height, width = self._target_input_size()
+        width, height = self.benchmark_frame_size()
+        image = self._letterbox(np.zeros((height, width, 3), dtype=np.uint8))[0]
+        height, width = image.shape[:2]
         tensor = np.zeros((1, 3, height, width), dtype=np.float32)
         started = time.perf_counter()
         self.session.run(None, {self.input_name: tensor})
@@ -336,12 +345,10 @@ class OnnxBiteDetector:
         image, gain, pad_x, pad_y = self._letterbox(frame)
         timing["letterbox_ms"] = (time.perf_counter() - stage_started) * 1000
         stage_started = time.perf_counter()
-        tensor = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        tensor = np.ascontiguousarray(
-            tensor.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-        )
+        tensor = cv2.dnn.blobFromImage(image, 1.0 / 255.0, swapRB=True, crop=False)
         timing["tensor_ms"] = (time.perf_counter() - stage_started) * 1000
         stage_started = time.perf_counter()
+        self.last_input_shape = tensor.shape
         outputs = self.session.run(None, {self.input_name: tensor})
         timing["session_ms"] = (time.perf_counter() - stage_started) * 1000
         stage_started = time.perf_counter()
@@ -474,7 +481,7 @@ class OnnxBiteDetector:
         resized = cv2.resize(
             frame,
             (target_width, target_height),
-            interpolation=cv2.INTER_AREA,
+            interpolation=cv2.INTER_LINEAR,
         )
         return resized, width / target_width, height / target_height
 

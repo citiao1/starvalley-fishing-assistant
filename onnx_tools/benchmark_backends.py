@@ -180,4 +180,9 @@ def _sha256(path: Path) -> str:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:2] == ["--validation"]:
+        from validate_models import main as validate
+        del sys.argv[1]
+        validate()
+    else:
+        raise SystemExit(main())

@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+from .feed_region import valid_profiles
 
 
 def project_root() -> Path:
@@ -42,6 +44,9 @@ class AppSettings:
     capture_fps: float = 10.0
     capture_buffer: int = 2
     capture_source: str = "game_window"
+    feed_regions: dict[str, list[float]] = field(default_factory=dict)
+    capture_backend: str = "dxcam"
+    static_onnx: bool = False
     window_probe_interval_seconds: float = 0.35
     opencv_threads: int = 1
     yolo_imgsz: int = 768
@@ -78,6 +83,13 @@ class AppPaths:
         if bundled.exists():
             return bundled
         return self.root / "models" / "best.onnx"
+
+    def selected_model(self, settings: AppSettings) -> Path:
+        if settings.inference_backend != "onnx":
+            return self.model_path
+        if settings.static_onnx:
+            return self.resources / "models" / "best_448x768.onnx"
+        return self.onnx_model_path
 
     @property
     def icon_path(self) -> Path:
@@ -122,8 +134,10 @@ def load_settings(paths: AppPaths) -> AppSettings:
         "preview_enabled",
         "pause_when_inactive",
         "use_cuda",
+        "static_onnx",
     ):
         defaults[key] = _coerce_bool(defaults[key], defaults[key])
+    defaults["capture_backend"] = _safe_choice(defaults["capture_backend"], {"auto", "wgc", "mss", "dxcam"}, "auto")
     defaults["capture_source"] = _safe_choice(
         defaults["capture_source"],
         {"game_window", "monitor"},
@@ -232,6 +246,7 @@ def load_settings(paths: AppPaths) -> AppSettings:
     )
     defaults["onnx_device_id"] = _bounded_int(defaults["onnx_device_id"], 0, 16, 1)
     defaults["yolo_imgsz"] = _bounded_int(defaults["yolo_imgsz"], 320, 1280, 768)
+    defaults["feed_regions"] = valid_profiles(defaults["feed_regions"])
     return AppSettings(**defaults)
 
 

@@ -7,9 +7,9 @@ import cv2
 import numpy as np
 
 
-BASE_WIDTH = 2560
-BASE_HEIGHT = 1440
-DIGIT_ROI = (2078, 1168, 2140, 1230)
+from .feed_region import pixel_region
+
+MORPH_KERNEL = np.ones((2, 2), np.uint8)
 CANONICAL_SIZE = (48, 64)
 
 
@@ -22,26 +22,23 @@ def read_image(path: Path) -> np.ndarray | None:
 
 
 def scaled_roi(width: int, height: int) -> tuple[int, int, int, int]:
-    sx = width / BASE_WIDTH
-    sy = height / BASE_HEIGHT
-    x1, y1, x2, y2 = DIGIT_ROI
-    return round(x1 * sx), round(y1 * sy), round(x2 * sx), round(y2 * sy)
+    return pixel_region(width, height, {})
 
 
 def red_mask(image: np.ndarray) -> np.ndarray:
     b, g, r = cv2.split(image)
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
+    scaled_red = r.astype(np.int32) * 100
     warm_red = (
         (r > 100)
-        & (r > g.astype(np.int16) * 1.28)
-        & (r > b.astype(np.int16) * 1.35)
+        & (scaled_red > g.astype(np.int32) * 128)
+        & (scaled_red > b.astype(np.int32) * 135)
         & (g < 190)
     )
     orange_red = ((h <= 25) | (h >= 170)) & (s > 55) & (v > 70)
     mask = (warm_red & orange_red).astype(np.uint8) * 255
-    kernel = np.ones((2, 2), np.uint8)
-    return cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    return cv2.morphologyEx(mask, cv2.MORPH_OPEN, MORPH_KERNEL)
 
 
 def largest_component(mask: np.ndarray) -> Optional[np.ndarray]:
@@ -137,6 +134,8 @@ class FeedZeroDetector:
 
     def classify_roi(self, roi: np.ndarray) -> tuple[str, float, float]:
         """Classify only the fixed stamina-digit crop."""
+        if roi is None or roi.size == 0:
+            return "not_found", 0.0, 0.0
         component = largest_component(red_mask(roi))
         if component is None:
             return "not_found", 0.0, 0.0

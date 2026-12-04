@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
+from datetime import datetime
 import logging
 import ctypes
 import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Empty, SimpleQueue
 from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -13,11 +16,12 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QCoreApplication, QObject, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 from PySide6.QtGui import QImage
 
 from .config import AppPaths, AppSettings
-from .feed_detector import FeedZeroDetector, scaled_roi
+from .feed_detector import FeedZeroDetector
+from .feed_region import pixel_region
 from .feed_state import FeedStateMachine
 from .input_control import TargetWindowInfo, WindowsInputController
 from .onnx_detector import OnnxBiteDetector
@@ -139,7 +143,7 @@ class BiteDetector:
         resized = cv2.resize(
             frame,
             (target_width, target_height),
-            interpolation=cv2.INTER_AREA,
+            interpolation=cv2.INTER_LINEAR,
         )
         return resized, width / target_width, height / target_height
 
@@ -153,6 +157,7 @@ class ScreenCapture:
         capture_fps: float = 30.0,
         capture_buffer: int = 2,
         capture_device_index: int = 0,
+        capture_backend: str = "auto",
     ) -> None:
         self.monitor_index = monitor_index
         self.input_controller = input_controller
@@ -162,6 +167,12 @@ class ScreenCapture:
         self.capture_fps = max(5, min(60, round(capture_fps)))
         self.capture_buffer = max(1, min(8, int(capture_buffer)))
         self.capture_device_index = max(0, int(capture_device_index))
+        self.capture_backend = capture_backend
+        self.actual_backend = ""
+        self.actual_device = None
+        self.actual_output = None
+        self.captured_at = 0.0
+        self._wgc = None
         self._mss = None
         self._dxcam = None
         self._monitors: list[dict[str, int]] = []
@@ -235,9 +246,13 @@ class ScreenCapture:
             return False
         if self._started:
             return True
-        self._start_dxcam()
+        self._start_backend()
         self._started = True
         return True
+
+    def suspend_delivery(self, paused: bool) -> None:
+        if self._wgc is not None:
+            self._wgc.set_paused(paused)
 
     def pause(self) -> None:
         if not self._started:
@@ -255,12 +270,20 @@ class ScreenCapture:
             )
         self.start()
 
-    def _output_index(self, monitor_index: int) -> int | None:
-        return (
-            None
-            if monitor_index == self._primary_monitor_index
-            else max(0, monitor_index - 1)
-        )
+    def _dxgi_output(self):
+        import dxcam
+
+        factory = getattr(dxcam, "__factory")
+        monitor = self.monitor
+        expected = (monitor["left"], monitor["top"], monitor["width"], monitor["height"])
+        device_ids = sorted(range(len(factory.outputs)), key=lambda i: i != self.capture_device_index)
+        for device in device_ids:
+            for index, output in enumerate(factory.outputs[device]):
+                output.update_desc()
+                bounds = output.desc.DesktopCoordinates
+                if output.attached_to_desktop and (bounds.left, bounds.top, *output.resolution) == expected:
+                    return device, index
+        raise ValueError(f"DXGI 没有与显示器 {expected} 匹配的输出")
 
     def _apply_monitor_region(self, monitor_index: int, restart: bool) -> bool:
         if not self._monitors or not (0 < monitor_index < len(self._monitors)):
@@ -306,15 +329,14 @@ class ScreenCapture:
             "width": right - left,
             "height": bottom - top,
         }
-        if changed and restart and self._started and self._dxcam is not None:
-            self._start_dxcam()
+        if changed and restart and self._started:
+            self.pause()
         return changed
 
     def _clear_target_region(self) -> None:
         if self.capture_source != "game_window":
             return
-        if getattr(self, "_dxcam", None) is not None:
-            self._stop_dxcam()
+        self._stop_dxcam()
         self._started = False
         self._region_key = None
         self._region_kind = "game_window"
@@ -323,46 +345,45 @@ class ScreenCapture:
         self._mss_region = None
         self.backend_name = "等待游戏窗口"
 
+    def _start_backend(self) -> None:
+        from .window_capture import WindowCapture
+
+        self.backend_error = ""
+        self.actual_device = self.actual_output = None
+        requested = self.capture_backend
+        if requested == "auto":
+            choices = ["wgc", "dxcam", "mss"] if self._window_hwnd else ["dxcam", "mss"]
+        else:
+            choices = [requested]
+        errors = []
+        for backend in choices:
+            try:
+                if backend == "wgc":
+                    if not self._window_hwnd:
+                        raise ValueError("WGC 需要游戏窗口客户区")
+                    self._wgc = WindowCapture(self._window_hwnd, self._screen_region, self.capture_fps)
+                elif backend == "dxcam":
+                    self._start_dxcam()
+                self.actual_backend = backend
+                self.backend_name = f"{backend} ({self._region_kind})"
+                self.backend_error = " / ".join(errors)
+                return
+            except Exception as exc:
+                self._stop_dxcam()
+                errors.append(f"{backend}: {exc}")
+        raise RuntimeError(" / ".join(errors))
+
     def _start_dxcam(self) -> None:
         import dxcam
 
-        self._stop_dxcam()
-        if self.monitor is None or self._screen_region is None:
-            self.backend_name = "等待游戏窗口"
-            return
-        monitor_left = int(self.monitor["left"])
-        monitor_top = int(self.monitor["top"])
         left, top, right, bottom = self._screen_region
-        local_region = (
-            left - monitor_left,
-            top - monitor_top,
-            right - monitor_left,
-            bottom - monitor_top,
+        x, y = self.monitor["left"], self.monitor["top"]
+        self.actual_device, self.actual_output = self._dxgi_output()
+        self._dxcam = dxcam.create(
+            device_idx=self.actual_device, output_idx=self.actual_output,
+            region=(left - x, top - y, right - x, bottom - y),
+            output_color="BGR", processor_backend="cv2", max_buffer_len=self.capture_buffer,
         )
-        output_index = self._output_index(self.monitor_index)
-        try:
-            self._dxcam = dxcam.create(
-                device_idx=self.capture_device_index,
-                output_idx=output_index,
-                region=local_region,
-                output_color="BGR",
-                max_buffer_len=self.capture_buffer,
-                processor_backend="cv2",
-            )
-            self._dxcam.start(
-                region=local_region,
-                target_fps=self.capture_fps,
-                video_mode=True,
-            )
-            self.backend_error = ""
-            self.backend_name = (
-                f"dxcam ({self._region_kind}, device {self.capture_device_index}, "
-                f"output {output_index})"
-            )
-        except Exception as exc:
-            self._stop_dxcam()
-            self.backend_error = f"{type(exc).__name__}: {exc}"
-            self.backend_name = f"mss fallback ({self._region_kind})"
 
     def _monitor_for_rect(
         self,
@@ -398,18 +419,27 @@ class ScreenCapture:
     def update_window(self, info: TargetWindowInfo) -> bool:
         return self.resolve_target_region(info)
 
-    def grab(self) -> np.ndarray:
-        if self._mss is None or self.monitor is None or not self._started:
-            self.open()
-        assert self._mss is not None
-        if self._screen_region is None or self._mss_region is None:
-            raise RuntimeError("游戏窗口尚未准备好采集")
-        if self._dxcam is not None:
-            frame = self._dxcam.get_latest_frame(copy=True)
-            if frame is not None:
-                return np.asarray(frame, dtype=np.uint8)
-        if self._mss_region is None:
-            raise RuntimeError("屏幕采集区域未初始化")
+    def grab(self) -> np.ndarray | None:
+        if not self._started or self._screen_region is None:
+            raise RuntimeError("采集尚未开始")
+        self.captured_at = time.monotonic()
+        try:
+            if self._wgc is not None:
+                packet = self._wgc.take()
+                if packet is None:
+                    return None
+                frame, self.captured_at = packet
+                return frame
+            if self._dxcam is not None:
+                return self._dxcam.grab(copy=False)
+        except Exception as exc:
+            if self.capture_backend != "auto":
+                raise
+            self._stop_dxcam()
+            self.actual_backend = "mss"
+            self.actual_device = self.actual_output = None
+            self.backend_name = f"mss ({self._region_kind})"
+            self.backend_error = f"采集失败，切换 MSS: {exc}"
         return np.asarray(self._mss.grab(self._mss_region), dtype=np.uint8)[:, :, :3]
 
     @property
@@ -429,7 +459,7 @@ class ScreenCapture:
 
     @property
     def capture_device(self) -> str:
-        return f"dxcam device {self.capture_device_index}"
+        return f"{self.actual_backend or self.capture_backend} device={self.actual_device} output={self.actual_output}"
 
     def close(self) -> None:
         self._stop_dxcam()
@@ -444,6 +474,9 @@ class ScreenCapture:
             self._mss = None
 
     def _stop_dxcam(self) -> None:
+        if getattr(self, "_wgc", None) is not None:
+            self._wgc.close()
+            self._wgc = None
         if getattr(self, "_dxcam", None) is None:
             return
         try:
@@ -501,9 +534,12 @@ class DetectionWorker(QObject):
         self._last_action = "暂无动作"
         self._last_log_at: dict[str, float] = {}
         self._settings_lock = threading.Lock()
+        self.input_tests = SimpleQueue()
+        self.preview_size = (960, 540)
         self._pending_settings: AppSettings | None = None
         self._emergency_requested = threading.Event()
         self._executor: ThreadPoolExecutor | None = None
+        self._submitted_region = None
         self._inference_future: Future | None = None
         self._latest_boxes: list[tuple[int, int, int, int, float]] = []
         self._latest_feed_label = "not_found"
@@ -529,6 +565,7 @@ class DetectionWorker(QObject):
         self._inference_times: deque[float] = deque()
         self._preview_times: deque[float] = deque()
         self._timing_samples: dict[str, deque[float]] = {
+            "result_age_ms": deque(maxlen=256),
             "capture_ms": deque(maxlen=256),
             "resize_ms": deque(maxlen=256),
             "feed_ms": deque(maxlen=256),
@@ -577,6 +614,7 @@ class DetectionWorker(QObject):
             for name in (
                 "monitor_index",
                 "capture_source",
+                "capture_backend",
                 "capture_fps",
                 "capture_buffer",
                 "capture_device_index",
@@ -591,8 +629,9 @@ class DetectionWorker(QObject):
                 capture_fps=settings.capture_fps,
                 capture_buffer=settings.capture_buffer,
                 capture_device_index=settings.capture_device_index,
+                capture_backend=settings.capture_backend,
             )
-            self._capture.open()
+            self._capture.prepare()
             self._log(
                 "info",
                 f"屏幕采集配置已更新: {self._capture.backend_name} / "
@@ -607,7 +646,10 @@ class DetectionWorker(QObject):
             settings.feed_retry_interval_seconds,
             settings.feed_input_failure_limit,
         )
-        if not settings.auto_feed_enabled or not settings.master_enabled:
+        if previous.feed_regions != settings.feed_regions:
+            self._latest_feed_label = "not_found"
+            self._feed_state.reset()
+        elif not settings.auto_feed_enabled or not settings.master_enabled:
             self._feed_state.reset()
         inference_settings_changed = any(
             getattr(previous, name) != getattr(settings, name)
@@ -664,6 +706,19 @@ class DetectionWorker(QObject):
         self._set_status("紧急停止：输入已锁定")
         self._log("warning", "用户触发紧急停止，所有自动输入已锁定", force=True)
 
+    def service_controls(self) -> None:
+        self._apply_emergency_stop()
+        if self._pending_settings is not None and self._inference_future is not None and self._inference_future.done():
+            self._inference_future = None
+        self._apply_pending_settings_if_idle()
+        if self._inference_future is not None:
+            return
+        try:
+            action = self.input_tests.get_nowait()
+        except Empty:
+            return
+        self.test_input(action)
+
     @Slot(str)
     def test_input(self, action: str) -> None:
         if self.settings.preview_only:
@@ -681,7 +736,6 @@ class DetectionWorker(QObject):
 
     def run(self) -> None:
         self._running = True
-        self._stop_event.clear()
         self._preview_started_at = 0.0
         self._capture_frames = 0
         self._inference_frames = 0
@@ -694,7 +748,6 @@ class DetectionWorker(QObject):
         self._preview_times.clear()
         for samples in self._timing_samples.values():
             samples.clear()
-        self._emergency_requested.clear()
         cv2.setNumThreads(max(1, int(self.settings.opencv_threads)))
         self._input.set_probe_interval(self.settings.window_probe_interval_seconds)
         self._executor = ThreadPoolExecutor(
@@ -702,7 +755,6 @@ class DetectionWorker(QObject):
             thread_name_prefix="fishing-inference",
         )
         try:
-            self._input.clear_emergency_stop()
             self._preview_started_at = time.perf_counter()
             self._last_metrics_at = 0.0
             self._next_preview_at = 0.0
@@ -713,9 +765,7 @@ class DetectionWorker(QObject):
                 not self._stop_event.is_set()
                 and not _needs_frame_processing(self.settings)
             ):
-                QCoreApplication.processEvents()
-                self._apply_emergency_stop()
-                self._apply_pending_settings_if_idle()
+                self.service_controls()
                 self._emit_metrics(None)
                 time.sleep(0.10)
             if self._stop_event.is_set():
@@ -729,6 +779,7 @@ class DetectionWorker(QObject):
                 capture_fps=self.settings.capture_fps,
                 capture_buffer=self.settings.capture_buffer,
                 capture_device_index=self.settings.capture_device_index,
+                capture_backend=self.settings.capture_backend,
             )
             self._capture.prepare()
             target_started = time.perf_counter()
@@ -757,9 +808,9 @@ class DetectionWorker(QObject):
 
             model_started = time.perf_counter()
             if self.settings.inference_backend == "onnx":
-                if not self.paths.onnx_model_path.exists():
+                if not self.paths.selected_model(self.settings).exists():
                     raise FileNotFoundError(
-                        f"找不到 ONNX 权重: {self.paths.onnx_model_path}"
+                        f"找不到 ONNX 权重: {self.paths.selected_model(self.settings)}"
                     )
                 torch_dll_dir = (
                     Path(sys.prefix)
@@ -772,7 +823,7 @@ class DetectionWorker(QObject):
                     (torch_dll_dir,) if torch_dll_dir.exists() else ()
                 )
                 self._bite = OnnxBiteDetector(
-                    self.paths.onnx_model_path,
+                    self.paths.selected_model(self.settings),
                     self.settings.confidence,
                     self.settings.yolo_imgsz,
                     self.settings.use_cuda,
@@ -780,6 +831,8 @@ class DetectionWorker(QObject):
                     execution_provider=self.settings.onnx_provider,
                     device_id=self.settings.onnx_device_id,
                 )
+                if all(self._capture.size):
+                    self._bite.frame_size = self._capture.size
             else:
                 if not self.paths.model_path.exists():
                     raise FileNotFoundError(
@@ -835,15 +888,11 @@ class DetectionWorker(QObject):
             self._inference_frames = 0
             self._set_status("预览运行中")
 
+            inactive_since = None
             next_inference_at = 0.0
-            next_event_pump_at = 0.0
             while not self._stop_event.is_set():
                 loop_now = time.monotonic()
-                if loop_now >= next_event_pump_at:
-                    QCoreApplication.processEvents()
-                    next_event_pump_at = loop_now + 0.10
-                self._apply_emergency_stop()
-                self._apply_pending_settings_if_idle()
+                self.service_controls()
                 if not _needs_frame_processing(self.settings):
                     if self._capture.is_started:
                         self._capture.pause()
@@ -866,7 +915,12 @@ class DetectionWorker(QObject):
                     self.settings.pause_when_inactive
                     and self._activity_state != GAME_ACTIVE
                 ):
-                    self._capture.pause()
+                    self._capture.suspend_delivery(True)
+                    self._submitted_region = None
+                    if inactive_since is None:
+                        inactive_since = loop_now
+                    if self._activity_state != GAME_INACTIVE or loop_now - inactive_since >= 1.5:
+                        self._capture.pause()
                     self._emit_metrics(None)
                     time.sleep(
                         0.20
@@ -874,6 +928,9 @@ class DetectionWorker(QObject):
                         else 0.05
                     )
                     continue
+                if inactive_since is not None:
+                    self._capture.suspend_delivery(False)
+                inactive_since = None
                 capture_was_started = self._capture.is_started
                 capture_started = time.perf_counter()
                 if not self._capture.start():
@@ -891,24 +948,17 @@ class DetectionWorker(QObject):
                     if self._capture.backend_error:
                         self._log(
                             "warning",
-                            f"DXcam 不可用，已回退 mss：{self._capture.backend_error}",
+                            self._capture.backend_error,
                             force=True,
                         )
                 started = time.perf_counter()
                 capture_started = time.perf_counter()
+                previous_backend = self._capture.actual_backend
                 frame = self._capture.grab()
-                if self._capture_frames == 0:
-                    self._log(
-                        "info",
-                        f"首帧已采集: first_frame_ms="
-                        f"{(time.perf_counter() - capture_started) * 1000:.1f}",
-                        force=True,
-                    )
-                self._last_capture_ms = (time.perf_counter() - capture_started) * 1000
-                self._timing_samples["capture_ms"].append(self._last_capture_ms)
-                self._capture_frames += 1
-                self._capture_times.append(time.monotonic())
-
+                if previous_backend != self._capture.actual_backend:
+                    self._log("warning", self._capture.backend_error, force=True)
+                capture_ms = (time.perf_counter() - capture_started) * 1000
+                acquired_at = self._capture.captured_at
                 now = time.monotonic()
                 if (
                     self._inference_future is not None
@@ -922,7 +972,9 @@ class DetectionWorker(QObject):
                         )
                         self._inference_frames += 1
                         self._inference_times.append(now)
-                        self._apply_detection_result(result, now)
+                        if (self._pending_settings is None and not self._stop_event.is_set()
+                                and self._submitted_region == self._capture._region_key):
+                            self._apply_detection_result(result, now)
                     except Exception as exc:
                         self._log(
                             "error",
@@ -931,7 +983,24 @@ class DetectionWorker(QObject):
                         )
                     finally:
                         self._inference_future = None
-                        self._apply_pending_settings_if_idle()
+                    if self._pending_settings is not None:
+                        continue
+
+                if frame is None:
+                    self._emit_metrics(None)
+                    time.sleep(1.0 / self.settings.capture_fps)
+                    continue
+                if self._capture_frames == 0:
+                    self._log(
+                        "info",
+                        f"首帧已采集: first_frame_ms="
+                        f"{(time.perf_counter() - capture_started) * 1000:.1f}",
+                        force=True,
+                    )
+                self._last_capture_ms = capture_ms
+                self._timing_samples["capture_ms"].append(self._last_capture_ms)
+                self._capture_frames += 1
+                self._capture_times.append(time.monotonic())
 
                 inference_interval = 1.0 / max(1.0, self.settings.inference_fps)
                 preview_interval = 1.0 / max(
@@ -965,7 +1034,7 @@ class DetectionWorker(QObject):
                             self._last_resize_ms
                         )
                         feed_x1, feed_y1, feed_x2, feed_y2 = (
-                            self._feed_roi_bounds(frame)
+                            pixel_region(frame.shape[1], frame.shape[0], settings_snapshot.feed_regions)
                         )
                         feed_frame = (
                             frame[feed_y1:feed_y2, feed_x1:feed_x2].copy()
@@ -975,6 +1044,12 @@ class DetectionWorker(QObject):
                             )
                             else frame[0:0, 0:0].copy()
                         )
+                        # DXcam may reuse its one-shot buffer on the next grab.
+                        if settings_snapshot.bite_detection_enabled and np.shares_memory(inference_frame, frame):
+                            inference_frame = inference_frame.copy()
+                        elif not settings_snapshot.bite_detection_enabled:
+                            inference_frame = feed_frame
+                        self._submitted_region = self._capture._region_key
                         self._inference_future = self._executor.submit(
                             self._detect_frame,
                             inference_frame,
@@ -982,7 +1057,7 @@ class DetectionWorker(QObject):
                             scale_x,
                             scale_y,
                             settings_snapshot,
-                            time.monotonic(),
+                            acquired_at,
                         )
                         next_inference_at = now + inference_interval
                 elif self._inference_future is not None and now >= next_inference_at:
@@ -1002,18 +1077,14 @@ class DetectionWorker(QObject):
                     self._last_qimage_ms = (time.perf_counter() - qimage_started) * 1000
                     self._timing_samples["preview_ms"].append(self._last_preview_ms)
                     self._timing_samples["qimage_ms"].append(self._last_qimage_ms)
+                    image.setText("game_size", f"{frame.shape[1]}x{frame.shape[0]}")
                     self.frame_ready.emit(image)
                     self._preview_times.append(now)
                     self._next_preview_at = now + preview_interval
                 self._emit_metrics(frame)
+                del frame
                 elapsed = time.perf_counter() - started
-                capture_interval = 1.0 / max(5.0, self.settings.capture_fps)
-                loop_interval = min(
-                    capture_interval,
-                    inference_interval,
-                    preview_interval if self.settings.preview_enabled else capture_interval,
-                )
-                time.sleep(max(0.0, loop_interval - elapsed))
+                time.sleep(max(0.0, 1.0 / self.settings.capture_fps - elapsed))
         except Exception as exc:
             self._set_status("运行错误")
             self._log("error", f"{type(exc).__name__}: {exc}", force=True)
@@ -1024,9 +1095,34 @@ class DetectionWorker(QObject):
                 self._executor.shutdown(wait=True, cancel_futures=True)
                 self._executor = None
             self._inference_future = None
+            try:
+                self._write_session_report()
+            except OSError as exc:
+                self._log("warning", f"性能报告写入失败: {exc}", force=True)
             self._running = False
             self._log("info", "检测线程已停止", force=True)
             self.finished.emit()
+
+    def _write_session_report(self):
+        capture = self._capture
+        detector = self._bite
+        report = {
+            "capture_backend": capture.actual_backend if capture else None,
+            "capture_device": capture.actual_device if capture else None,
+            "capture_output": capture.actual_output if capture else None,
+            "onnx_provider": getattr(detector, "device", None),
+            "onnx_device_id": getattr(detector, "device_id", None),
+            "onnx_input_shape": getattr(detector, "last_input_shape", None),
+            "capture_frames": self._capture_frames,
+            "inference_frames": self._inference_frames,
+            "inference_skipped": self._inference_skipped,
+            "stale_action_skips": self._stale_action_skips,
+            "stage_window_samples": 256,
+            "stages_ms": {k: self._timing_stats(k) for k, v in self._timing_samples.items() if v},
+            "result_age_p95_ms": self._timing_stats("result_age_ms")["p95"] if self._timing_samples["result_age_ms"] else None,
+        }
+        path = self.paths.log_dir / f"session_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
+        path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -1131,6 +1227,7 @@ class DetectionWorker(QObject):
         zero_score = result.zero_score
         nonzero_score = result.nonzero_score
         self._last_result_age_ms = max(0.0, now - result.captured_at) * 1000
+        self._timing_samples["result_age_ms"].append(self._last_result_age_ms)
         self._last_feed_ms = result.timing.get("feed_ms", 0.0)
         self._timing_samples["feed_ms"].append(self._last_feed_ms)
         for timing_name in (
@@ -1146,6 +1243,11 @@ class DetectionWorker(QObject):
         self._latest_bite_confidence = bite_confidence
         self._latest_zero_score = zero_score
         self._latest_nonzero_score = nonzero_score
+
+        if self._last_result_age_ms > self.settings.inference_result_max_age_seconds * 1000:
+            self._stale_action_skips += 1
+            self._set_status(f"结果过期，跳过动作 ({self._last_result_age_ms:.0f} ms)")
+            return
 
         if bite_boxes:
             self._bite_streak += 1
@@ -1174,18 +1276,11 @@ class DetectionWorker(QObject):
             action_status = "检测到上钩"
         elif feed_label == "zero":
             action_status = "检测到红 0"
-        stale_result = (
-            self._last_result_age_ms
-            > self.settings.inference_result_max_age_seconds * 1000
-        )
-        if stale_result:
-            self._stale_action_skips += 1
-            action_status = f"结果过期，跳过动作 ({self._last_result_age_ms:.0f} ms)"
         reel_considered = False
         if (
             self.settings.master_enabled
+            and self._activity_state == GAME_ACTIVE
             and not self.settings.preview_only
-            and not stale_result
         ):
             if (
                 self.settings.auto_reel_enabled
@@ -1258,19 +1353,9 @@ class DetectionWorker(QObject):
 
         self._set_status(action_status)
 
-    @staticmethod
-    def _feed_roi_bounds(frame: np.ndarray) -> tuple[int, int, int, int]:
-        x1, y1, x2, y2 = scaled_roi(frame.shape[1], frame.shape[0])
-        return (
-            max(0, x1),
-            max(0, y1),
-            min(frame.shape[1], x2),
-            min(frame.shape[0], y2),
-        )
-
     def _emit_metrics(self, frame: np.ndarray | None) -> None:
         now_perf = time.perf_counter()
-        if now_perf - self._last_metrics_at < 0.2:
+        if now_perf - self._last_metrics_at < (1.0 if self._activity_state == GAME_ACTIVE else 0.2):
             return
         self._last_metrics_at = now_perf
         now = time.monotonic()
@@ -1292,6 +1377,8 @@ class DetectionWorker(QObject):
                         else "0 × 0"
                     )
                 ),
+                "actual_monitor": self._capture.monitor_index if self._capture else None,
+                "actual_capture_adapter": self._capture.actual_device if self._capture else None,
                 "capture_backend": self._capture.backend_name if self._capture else "未知",
                 "capture_source": (
                     self._capture.region_name if self._capture else "未知"
@@ -1349,7 +1436,7 @@ class DetectionWorker(QObject):
         if not values:
             return {"last": 0.0, "avg": 0.0, "p50": 0.0, "p95": 0.0}
         return {
-            "last": values[-1],
+            "last": self._timing_samples[name][-1],
             "avg": sum(values) / len(values),
             "p50": values[(len(values) - 1) * 50 // 100],
             "p95": values[(len(values) - 1) * 95 // 100],
@@ -1361,16 +1448,10 @@ class DetectionWorker(QObject):
         boxes: list[tuple[int, int, int, int, float]],
         feed_label: str,
     ) -> np.ndarray:
-        max_width = 960
-        if frame.shape[1] > max_width:
-            scale = max_width / frame.shape[1]
-            annotated = cv2.resize(
-                frame,
-                (max_width, max(1, round(frame.shape[0] * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
-        else:
-            annotated = frame.copy()
+        width, height = self.preview_size
+        scale = min(width / frame.shape[1], height / frame.shape[0])
+        size = (max(1, round(frame.shape[1] * scale)), max(1, round(frame.shape[0] * scale)))
+        annotated = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR) if size != (frame.shape[1], frame.shape[0]) else frame.copy()
 
         scale_x = annotated.shape[1] / frame.shape[1]
         scale_y = annotated.shape[0] / frame.shape[0]
@@ -1398,7 +1479,9 @@ class DetectionWorker(QObject):
                 1,
                 cv2.LINE_AA,
             )
-        x1, y1, x2, y2 = scaled_roi(annotated.shape[1], annotated.shape[0])
+        left, top, right, bottom = pixel_region(frame.shape[1], frame.shape[0], self.settings.feed_regions)
+        x1, x2 = round(left * scale_x), round(right * scale_x)
+        y1, y2 = round(top * scale_y), round(bottom * scale_y)
         roi_color = (70, 190, 255) if feed_label == "zero" else (160, 160, 160)
         cv2.rectangle(annotated, (x1, y1), (x2, y2), roi_color, 2)
         cv2.putText(
@@ -1415,21 +1498,9 @@ class DetectionWorker(QObject):
 
     @staticmethod
     def _to_qimage(frame: np.ndarray) -> QImage:
-        max_width = 960
-        if frame.shape[1] > max_width:
-            scale = max_width / frame.shape[1]
-            frame = cv2.resize(
-                frame,
-                (max_width, max(1, round(frame.shape[0] * scale))),
-                interpolation=cv2.INTER_AREA,
-            )
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         return QImage(
-            rgb.data,
-            rgb.shape[1],
-            rgb.shape[0],
-            rgb.strides[0],
-            QImage.Format.Format_RGB888,
+            frame.data, frame.shape[1], frame.shape[0], frame.strides[0],
+            QImage.Format.Format_BGR888,
         ).copy()
 
     def _set_status(self, status: str) -> None:
@@ -1453,29 +1524,12 @@ class DetectionWorker(QObject):
 
 
 class WorkerController(QObject):
-    settings_changed = Signal(object)
-    stop_requested = Signal()
-    emergency_requested = Signal()
-    input_test_requested = Signal(str)
-
     def __init__(self, paths: AppPaths, settings: AppSettings) -> None:
         super().__init__()
         self.worker = DetectionWorker(paths, settings)
         self.thread = QThread()
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
-        self.settings_changed.connect(
-            self.worker.apply_settings,
-            Qt.ConnectionType.QueuedConnection,
-        )
-        self.emergency_requested.connect(
-            self.worker._apply_emergency_stop,
-            Qt.ConnectionType.QueuedConnection,
-        )
-        self.input_test_requested.connect(
-            self.worker.test_input,
-            Qt.ConnectionType.QueuedConnection,
-        )
         self.worker.finished.connect(self.thread.quit)
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.finished.connect(self.thread.deleteLater)
@@ -1489,10 +1543,9 @@ class WorkerController(QObject):
 
     def emergency_stop(self) -> None:
         self.worker.request_emergency_stop()
-        self.emergency_requested.emit()
 
     def test_input(self, action: str) -> None:
-        self.input_test_requested.emit(action)
+        self.worker.input_tests.put(action)
 
     def update_settings(self, settings: AppSettings) -> None:
-        self.settings_changed.emit(replace(settings))
+        self.worker.apply_settings(settings)
