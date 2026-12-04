@@ -77,7 +77,9 @@ begin
       repeat
         Candidate := Dir + Entry.Name + '\app_data\settings.json';
         if StrToVersion(Copy(Entry.Name, 2, Length(Entry.Name)), Found) and
-           (Found < Current) and (Found > Best) and FileExists(Candidate) and
+           ((Found < Current) or
+            (('{#Version}' = '0.1') and ((Entry.Name = 'v1.2.0') or (Entry.Name = 'v1.2.1')))) and
+           (Found > Best) and FileExists(Candidate) and
            FileExists(Dir + Entry.Name + '\.starbay-release') then begin
           Best := Found;
           Result := Candidate;
