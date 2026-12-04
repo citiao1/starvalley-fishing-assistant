@@ -1,37 +1,37 @@
-param(
+﻿param(
     [ValidateSet("auto", "directml", "cuda")]
     [string]$Provider = "auto",
     [switch]$KeepBuild,
-    [string]$DistPath = ""
+    [string]$DistPath = "",
+    [string]$PythonExe = ""
 )
 
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pythonCandidates = @(
+    $PythonExe,
+    (Join-Path $root ".venv\Scripts\python.exe"),
     (Join-Path $root "tools\python312_portable\python.exe"),
     (Join-Path $root "build\python312-venv\Scripts\python.exe"),
-    (Join-Path $root "build\python-env\bin\python.exe")
+    (Join-Path $root "build\python-env\bin\python.exe"),
+    (Get-Command python -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
 )
 $python = $pythonCandidates | Where-Object {
-    Test-Path -LiteralPath $_
-} | Select-Object -First 1
-$depsCandidates = if ($Provider -in @("auto", "directml")) {
-    @("D:\Temp\starvalley_ort_dml_deps")
-} else {
-    @("D:\Temp\starvalley_ort120_deps")
-}
-$deps = $depsCandidates | Where-Object {
-    Test-Path -LiteralPath $_
+    $_ -and (Test-Path -LiteralPath $_)
 } | Select-Object -First 1
 $dist = Join-Path $root "dist"
 if (-not [string]::IsNullOrWhiteSpace($DistPath)) {
     $dist = [IO.Path]::GetFullPath((Join-Path $root $DistPath))
 }
-$name = "星布谷地钓鱼助手_ONNX_$Provider"
+$name = if ($Provider -eq "auto") { "星湾自动钓鱼助手" } else { "星湾自动钓鱼助手_$Provider" }
 
 if ([string]::IsNullOrWhiteSpace($python)) {
     throw "No usable 64-bit Python environment found. Checked: $($pythonCandidates -join ', ')"
+}
+& $python -c "import struct, cv2, numpy, PySide6, onnxruntime, PyInstaller, pefile; assert struct.calcsize('P') == 8, '64-bit Python is required'"
+if ($LASTEXITCODE -ne 0) {
+    throw "Python must be 64-bit with requirements.txt and the selected ONNX runtime installed. Use -PythonExe to select an environment."
 }
 if (-not (Test-Path -LiteralPath (Join-Path $root "models\best.onnx"))) {
     throw "ONNX model not found"
@@ -42,6 +42,9 @@ $pyinstallerCache = Join-Path $root "build\.pyinstaller-cache"
 New-Item -ItemType Directory -Force -Path $pyinstallerCache | Out-Null
 $previousPyInstallerConfig = $env:PYINSTALLER_CONFIG_DIR
 $env:PYINSTALLER_CONFIG_DIR = $pyinstallerCache
+$versionFile = Join-Path $root "build\version-info.txt"
+& $python (Join-Path $root "release_tools\write_version_info.py") $versionFile
+if ($LASTEXITCODE -ne 0) { throw "Failed to write executable version metadata" }
 $pyinstallerArgs = @(
     "--noconfirm",
     "--clean",
@@ -50,16 +53,21 @@ $pyinstallerArgs = @(
     "--uac-admin",
     "--distpath", $dist,
     "--name", $name,
-    "--paths", $deps,
     "--icon", "assets\app_icon.ico",
+    "--version-file", $versionFile,
     "--add-data", "models\best.onnx;models",
     "--add-data", "templates;templates",
     "--add-data", "assets\app_icon.ico;assets",
+    "--add-data", "assets\planet-background.webp;assets",
+    "--add-data", "assets\up.svg;assets",
+    "--add-data", "assets\down.svg;assets",
     "--hidden-import", "onnxruntime",
     "--hidden-import", "onnxruntime.capi.onnxruntime_pybind11_state",
     "--collect-all", "onnxruntime",
     "--hidden-import", "opencv_feed_zero",
     "--collect-all", "dxcam",
+    "--collect-all", "windows_capture",
+    "--add-data", "models\best_448x768.onnx;models",
     "--hidden-import", "PySide6.QtCore",
     "--hidden-import", "PySide6.QtGui",
     "--hidden-import", "PySide6.QtWidgets",
@@ -77,13 +85,6 @@ $pyinstallerArgs = @(
     "--exclude-module", "scipy",
     "run_app_onnx.py"
 )
-if (
-    -not [string]::IsNullOrWhiteSpace($deps) `
-    -and $python -notlike "*\build\python312-venv\Scripts\python.exe"
-) {
-    $pyinstallerArgs = @("--paths", $deps) + $pyinstallerArgs
-}
-
 $originalPath = $env:PATH
 try {
     $env:PATH = (($originalPath -split ';') | Where-Object {

@@ -500,21 +500,23 @@ class WindowsInputController:
         self._next_target_probe_at = now + self._target_probe_interval
 
         hwnd = self._target_hwnd
-        if not hwnd or not self._is_target_window(hwnd):
-            hwnd = self._find_target_window()
-        if not hwnd:
-            return self._clear_target("未找到 PetitPlanet.exe 可见窗口")
-
         pid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        process_name = self._process_name(pid.value)
-        if process_name not in self.TARGET_PROCESS_NAMES:
-            return self._clear_target(
-                f"前台进程 {process_name or '未知'} 不是 PetitPlanet.exe，已拒绝绑定"
-            )
-
+        if hwnd and user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd):
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        cached = self._target_info
+        if not force and cached.valid and pid.value and cached.pid == pid.value and _same_hwnd(cached.hwnd, hwnd):
+            process_name = cached.process_name
+            privilege = cached.privilege
+        else:
+            hwnd = self._find_target_window()
+            if not hwnd:
+                return self._clear_target("未找到 PetitPlanet.exe 可见窗口")
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            process_name = self._process_name(pid.value)
+            if process_name not in self.TARGET_PROCESS_NAMES:
+                return self._clear_target("目标进程已改变")
+            privilege = self._privilege_description(pid.value)
         title = self._window_text(hwnd)
-        privilege = self._privilege_description(pid.value)
         client_rect = self._client_rect_screen(hwnd)
         info = TargetWindowInfo(
             hwnd=_hwnd_value(hwnd),

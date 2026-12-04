@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+from .feed_region import valid_profiles
 
 
 def project_root() -> Path:
@@ -28,11 +30,11 @@ class AppSettings:
     preview_only: bool = True
     preview_enabled: bool = False
     pause_when_inactive: bool = True
-    confidence: float = 0.05
-    bite_action_confidence: float = 0.15
+    confidence: float = 0.65
+    bite_action_confidence: float = 0.65
     bite_confirm_frames: int = 1
     feed_confirm_frames: int = 3
-    feed_min_interval_seconds: float = 0.35
+    feed_min_interval_seconds: float = 0.80
     feed_retry_interval_seconds: float = 0.75
     feed_input_failure_limit: int = 3
     reel_cooldown_seconds: float = 1.5
@@ -42,6 +44,9 @@ class AppSettings:
     capture_fps: float = 10.0
     capture_buffer: int = 2
     capture_source: str = "game_window"
+    feed_regions: dict[str, list[float]] = field(default_factory=dict)
+    capture_backend: str = "dxcam"
+    static_onnx: bool = False
     window_probe_interval_seconds: float = 0.35
     opencv_threads: int = 1
     yolo_imgsz: int = 768
@@ -78,6 +83,13 @@ class AppPaths:
         if bundled.exists():
             return bundled
         return self.root / "models" / "best.onnx"
+
+    def selected_model(self, settings: AppSettings) -> Path:
+        if settings.inference_backend != "onnx":
+            return self.model_path
+        if settings.static_onnx:
+            return self.resources / "models" / "best_448x768.onnx"
+        return self.onnx_model_path
 
     @property
     def icon_path(self) -> Path:
@@ -122,8 +134,10 @@ def load_settings(paths: AppPaths) -> AppSettings:
         "preview_enabled",
         "pause_when_inactive",
         "use_cuda",
+        "static_onnx",
     ):
         defaults[key] = _coerce_bool(defaults[key], defaults[key])
+    defaults["capture_backend"] = _safe_choice(defaults["capture_backend"], {"auto", "wgc", "mss", "dxcam"}, "auto")
     defaults["capture_source"] = _safe_choice(
         defaults["capture_source"],
         {"game_window", "monitor"},
@@ -150,12 +164,12 @@ def load_settings(paths: AppPaths) -> AppSettings:
         },
         "sendinput_scan",
     )
-    defaults["confidence"] = _bounded_float(defaults["confidence"], 0.005, 0.99, 0.05)
+    defaults["confidence"] = _bounded_float(defaults["confidence"], 0.005, 0.99, AppSettings.confidence)
     defaults["bite_action_confidence"] = _bounded_float(
         defaults["bite_action_confidence"],
         0.02,
         0.99,
-        0.15,
+        AppSettings.bite_action_confidence,
     )
     defaults["bite_confirm_frames"] = _bounded_int(
         defaults["bite_confirm_frames"],
@@ -173,16 +187,13 @@ def load_settings(paths: AppPaths) -> AppSettings:
         defaults["feed_min_interval_seconds"],
         0.2,
         1.0,
-        0.35,
+        AppSettings.feed_min_interval_seconds,
     )
-    defaults["feed_retry_interval_seconds"] = max(
-        defaults["feed_min_interval_seconds"],
-        _bounded_float(
-            defaults["feed_retry_interval_seconds"],
-            0.2,
-            3.0,
-            0.75,
-        ),
+    defaults["feed_retry_interval_seconds"] = _bounded_float(
+        defaults["feed_retry_interval_seconds"],
+        0.2,
+        3.0,
+        AppSettings.feed_retry_interval_seconds,
     )
     defaults["feed_input_failure_limit"] = _bounded_int(
         defaults["feed_input_failure_limit"],
@@ -232,6 +243,7 @@ def load_settings(paths: AppPaths) -> AppSettings:
     )
     defaults["onnx_device_id"] = _bounded_int(defaults["onnx_device_id"], 0, 16, 1)
     defaults["yolo_imgsz"] = _bounded_int(defaults["yolo_imgsz"], 320, 1280, 768)
+    defaults["feed_regions"] = valid_profiles(defaults["feed_regions"])
     return AppSettings(**defaults)
 
 

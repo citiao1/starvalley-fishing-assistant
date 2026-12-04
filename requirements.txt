@@ -1,4 +1,8 @@
-PySide6_Essentials
+PySide6_Essentials>=6.8,<7
+numpy>=2,<3
+opencv-python>=4.10,<6
 mss
-dxcam
-PyInstaller
+dxcam==0.3.0
+PyInstaller>=6,<7
+pefile>=2024.8.26
+windows-capture==2.0.1; sys_platform == "win32"

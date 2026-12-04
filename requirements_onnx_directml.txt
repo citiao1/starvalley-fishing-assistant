@@ -1,2 +1,3 @@
 # Smaller GPU deployment alternative for Windows.
 onnxruntime-directml==1.24.4
+windows-capture==2.0.1; sys_platform == "win32"

@@ -1,5 +1,7 @@
 # Local Python/runtime environments
 tools/
+.venv/
+venv/
 dist/
 build/
 .codegraph/
@@ -24,6 +26,20 @@ app_data/logs/
 app_data/*.json
 !app_data/settings.example.json
 app_data/*.jpg
+app_data/*.png
+app_data/*.log
+
+# Distribution assets belong on GitHub Releases
+发布版/
+历史发布/
+介绍视频/
+/release_20*/
+*.exe
+*.log
+*.egg-info/
+.env
+.env.*
+!.env.example
 
 # Generated preview copies
 assets/app_icon.png

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$KeepBuild
 )
 
@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $python = Join-Path $root "tools\python312_portable\python.exe"
 $dist = Join-Path $root "dist"
-$name = "星布谷地钓鱼助手"
+$name = "星湾自动钓鱼助手"
 
 if (-not (Test-Path $python)) {
     throw "Portable Python not found: $python"
@@ -21,6 +21,9 @@ $pyinstallerCache = Join-Path $root "build\.pyinstaller-cache"
 New-Item -ItemType Directory -Force -Path $pyinstallerCache | Out-Null
 $previousPyInstallerConfig = $env:PYINSTALLER_CONFIG_DIR
 $env:PYINSTALLER_CONFIG_DIR = $pyinstallerCache
+$versionFile = Join-Path $root "build\version-info.txt"
+& $python (Join-Path $root "release_tools\write_version_info.py") $versionFile
+if ($LASTEXITCODE -ne 0) { throw "Failed to write executable version metadata" }
 $pyinstallerArgs = @(
     "--noconfirm",
     "--clean",
@@ -28,9 +31,13 @@ $pyinstallerArgs = @(
     "--uac-admin",
     "--name", $name,
     "--icon", "assets\app_icon.ico",
+    "--version-file", $versionFile,
     "--add-data", "runs\fishing_yolo11n_v1\weights\best.pt;models",
     "--add-data", "templates;templates",
     "--add-data", "assets\app_icon.ico;assets",
+    "--add-data", "assets\planet-background.webp;assets",
+    "--add-data", "assets\up.svg;assets",
+    "--add-data", "assets\down.svg;assets",
     "--hidden-import", "opencv_feed_zero",
     "--collect-all", "dxcam",
     "--hidden-import", "PySide6.QtCore",
