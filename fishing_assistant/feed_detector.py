@@ -11,6 +11,9 @@ from .feed_region import pixel_region
 
 MORPH_KERNEL = np.ones((2, 2), np.uint8)
 CANONICAL_SIZE = (48, 64)
+# Bundled reference screenshots still contain the digit at the original HUD position.
+TEMPLATE_SIZE = (2560, 1440)
+TEMPLATE_BOX = (2078, 1168, 2140, 1230)
 
 
 def read_image(path: Path) -> np.ndarray | None:
@@ -23,6 +26,11 @@ def read_image(path: Path) -> np.ndarray | None:
 
 def scaled_roi(width: int, height: int) -> tuple[int, int, int, int]:
     return pixel_region(width, height, {})
+
+
+def template_roi(width: int, height: int) -> tuple[int, int, int, int]:
+    return tuple(round(n * size / reference) for n, size, reference in
+                 zip(TEMPLATE_BOX, (width, height) * 2, TEMPLATE_SIZE * 2))
 
 
 def red_mask(image: np.ndarray) -> np.ndarray:
@@ -75,7 +83,7 @@ def canonicalize(component: np.ndarray) -> np.ndarray:
 
 
 def make_template(image: np.ndarray) -> Optional[np.ndarray]:
-    x1, y1, x2, y2 = scaled_roi(image.shape[1], image.shape[0])
+    x1, y1, x2, y2 = template_roi(image.shape[1], image.shape[0])
     component = largest_component(red_mask(image[y1:y2, x1:x2]))
     return canonicalize(component) if component is not None else None
 

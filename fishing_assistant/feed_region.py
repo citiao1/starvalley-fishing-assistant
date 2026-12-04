@@ -3,8 +3,10 @@ from fractions import Fraction
 import re
 
 REFERENCE_SIZE = (2560, 1440)
-REFERENCE_BOX = (2078, 1168, 2140, 1230)
-DEFAULT_REGION = tuple(n / size for n, size in zip(REFERENCE_BOX, REFERENCE_SIZE * 2))
+# Saved 16:9 calibration for the current game HUD, retained without pixel rounding.
+DEFAULT_REGION = (0.7947635135135134, 0.7695195195195195,
+                  0.8124999999999999, 0.8160660660660659)
+REFERENCE_BOX = tuple(round(n * size) for n, size in zip(DEFAULT_REGION, REFERENCE_SIZE * 2))
 
 
 def valid_profiles(value):
