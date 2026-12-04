@@ -56,7 +56,7 @@ class CaptureTests(TestCase):
     def test_runtime_capture_settings_do_not_start_capture(self):
         settings = AppSettings()
         with mock.patch("fishing_assistant.engine.SessionLogger"):
-            worker = DetectionWorker(NS(log_file="unused"), settings)
+            worker = DetectionWorker(NS(log_file="unused", resources=Path(__file__).resolve().parents[1]), settings)
         worker._capture = mock.Mock()
         with mock.patch("fishing_assistant.engine.ScreenCapture") as factory:
             worker.apply_settings(replace(settings, capture_fps=15))
@@ -91,7 +91,7 @@ class DetectionTests(TestCase):
         settings = AppSettings(master_enabled=True, auto_reel_enabled=True, auto_feed_enabled=True,
                                preview_only=False, feed_confirm_frames=1)
         with mock.patch("fishing_assistant.engine.SessionLogger"):
-            worker = DetectionWorker(NS(log_file="unused"), settings)
+            worker = DetectionWorker(NS(log_file="unused", resources=Path(__file__).resolve().parents[1]), settings)
         worker._input = mock.Mock()
         worker._activity_state = GAME_ACTIVE
         result = DetectionResult([(0,0,4,4,0.9)], 0.9, "zero", 1.0, 0.0, 5, 1.0, {})
@@ -109,7 +109,7 @@ class DetectionTests(TestCase):
             self.assertFalse(input_controller.left_click())
             self.assertFalse(input_controller.press_z())
         with mock.patch("fishing_assistant.engine.SessionLogger"):
-            worker = DetectionWorker(NS(log_file="unused"), AppSettings(preview_only=True))
+            worker = DetectionWorker(NS(log_file="unused", resources=Path(__file__).resolve().parents[1]), AppSettings(preview_only=True))
         worker._input = mock.Mock()
         for action in ("z", "left_click"):
             worker.test_input(action)
@@ -163,6 +163,20 @@ class SettingsTests(TestCase):
             w.hotkey_registered = False
             try:
                 save.reset_mock()
+                self.assertEqual(w.advanced_click_interval.value(), 100)
+                self.assertEqual(w.advanced_target.currentData(), "hybrid")
+                self.assertEqual(w.advanced_target.count(), 2)
+                self.assertEqual(w.advanced_target.findData("rod_tail"), -1)
+                self.assertEqual(w.advanced_color_policy.currentData(), "three_color")
+                self.assertEqual(w.confidence.value(), .3)
+                self.assertEqual(w.bite_action_confidence.value(), .3)
+                self.assertFalse(hasattr(w,"advanced_mask"))
+                w.advanced_target.setCurrentIndex(w.advanced_target.findData("line"))
+                self.assertEqual(save.call_args.args[1].advanced_reel_target, "line")
+                w.advanced_click_interval.setValue(250)
+                self.assertEqual(save.call_args.args[1].advanced_reel_click_interval_ms, 250)
+                w.advanced_reel.setChecked(False)
+                self.assertFalse(save.call_args.args[1].advanced_reel_enabled)
                 w.capture_source.setCurrentIndex(w.capture_source.findData("monitor"))
                 self.assertEqual(save.call_args.args[1].capture_source, "monitor")
                 w.static_onnx.setChecked(True)

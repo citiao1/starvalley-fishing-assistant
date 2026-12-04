@@ -140,7 +140,8 @@ class WindowsInputController:
     _cached_user32 = None
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._held_mouse = None
         self._emergency_stop = threading.Event()
         self._target_hwnd = wintypes.HWND(0)
         self._target_description = "未绑定"
@@ -548,6 +549,7 @@ class WindowsInputController:
 
     def trigger_emergency_stop(self) -> None:
         self._emergency_stop.set()
+        self.left_up()
 
     @property
     def emergency_stopped(self) -> bool:
@@ -785,8 +787,70 @@ class WindowsInputController:
         )
         return down_sent == 1 and up_sent == 1
 
+    @property
+    def left_button_held(self) -> bool:
+        return getattr(self, "_held_mouse", None) is not None
+
+    def left_down(self, method: str = "sendinput_scan") -> bool:
+        """Own one nonblocking press. Never activates or switches a window."""
+        with self._lock:
+            if self.emergency_stopped or not self.target_is_foreground:
+                self.last_result = "高级收杆：急停或游戏未在前台，拒绝按下"
+                return False
+            if self.left_button_held:
+                return True
+            hwnd = self._target_hwnd
+            user32 = self._user32()
+            if user32.IsIconic(hwnd):
+                self.last_result = "高级收杆：游戏已最小化，拒绝按下"
+                return False
+            lparam = 0
+            if method == "postmessage":
+                point = _Point()
+                if user32.GetCursorPos(ctypes.byref(point)):
+                    user32.ScreenToClient(hwnd, ctypes.byref(point))
+                lparam = ((int(point.y) & 0xFFFF) << 16) | (int(point.x) & 0xFFFF)
+                sent = bool(user32.PostMessageW(hwnd, self.WM_LBUTTONDOWN,
+                                              self.MK_LBUTTON, lparam))
+            else:
+                sent = self._send_mouse_flag(self.MOUSEEVENTF_LEFTDOWN)
+            if sent:
+                self._held_mouse = (method, hwnd, lparam)
+            self.last_result = f"高级收杆左键按下：{'成功' if sent else '失败'}"
+            return sent
+
+    def _send_mouse_flag(self, flag: int) -> bool:
+        event = (_Input * 1)(_Input(type=self.INPUT_MOUSE, u=_InputUnion()))
+        event[0].mi.dwFlags = flag
+        return self._send_inputs(event) == 1
+
+    def left_up(self) -> bool:
+        """Release our press even after focus loss, emergency stop or HWND change.
+
+        Failed releases retain ownership so the watchdog can retry. Window
+        messages go to the original HWND, never the newly foreground window.
+        """
+        with self._lock:
+            held = getattr(self, "_held_mouse", None)
+            if held is None:
+                return True
+            method, hwnd, lparam = held
+            if method == "postmessage":
+                user32 = self._user32()
+                sent = (not user32.IsWindow(hwnd) or
+                        bool(user32.PostMessageW(hwnd, self.WM_LBUTTONUP, 0, lparam)))
+            else:
+                sent = self._send_mouse_flag(self.MOUSEEVENTF_LEFTUP)
+            if sent:
+                self._held_mouse = None
+            self.last_result = f"高级收杆左键释放：{'成功' if sent else '失败，等待重试'}"
+            return sent
+
     def left_click(self, method: str = "postmessage") -> bool:
         with self._lock:
+            if self.left_button_held:
+                self.last_result = "高级收杆持有左键，跳过普通单击"
+                return False
             if self.emergency_stopped:
                 self.last_result = "紧急停止已锁定"
                 return False

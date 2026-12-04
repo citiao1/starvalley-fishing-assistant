@@ -39,6 +39,7 @@ class FeedRegionTests(TestCase):
         from fishing_assistant.engine import DetectionWorker
         profiles = {"8:5": [.5, .4, .55, .45]}
         worker = SimpleNamespace(preview_size=(321, 240), settings=AppSettings(feed_regions=profiles))
+        worker._advanced = SimpleNamespace(snapshot=lambda: {"active": False})
         frame = np.zeros((1200, 1920, 3), np.uint8)
         image = DetectionWorker._annotate(worker, frame, [], "zero")
         left, top, right, _ = pixel_region(1920, 1200, profiles)

@@ -30,7 +30,16 @@ def client_slice(hwnd, rect, width, height):
 
 
 class WindowCapture:
-    def __init__(self, hwnd, rect, fps):
+    def __init__(self, hwnd, rect, fps, color_mode="auto", hdr_brightness=100, display_color=None):
+        from .display_color import query_display_color
+        self._hdr = None
+        info = display_color if display_color is not None else query_display_color(hwnd)
+        if color_mode == "hdr" or (color_mode == "auto" and info.hdr_enabled):
+            from .hdr_capture import HdrWindowCapture
+            self._hdr = HdrWindowCapture(hwnd, rect, fps, info.white_nits, hdr_brightness)
+            self.color_description = self._hdr.color_description
+            return
+        self.color_description = "SDR BGRA8"
         from windows_capture import WindowsCapture
 
         self.latest = None
@@ -72,6 +81,9 @@ class WindowCapture:
         self.control = capture.start_free_threaded()
 
     def set_paused(self, paused):
+        if self._hdr is not None:
+            self._hdr.set_paused(paused)
+            return
         with self.lock:
             if paused:
                 self.accept_after = float("inf")
@@ -81,6 +93,8 @@ class WindowCapture:
                 self.received = False
 
     def take(self):
+        if self._hdr is not None:
+            return self._hdr.take()
         if self.error or self.closed or self.control.is_finished():
             raise RuntimeError(self.error or "WGC 会话已关闭")
         if not self.received and time.monotonic() - self.started > 2.0:
@@ -90,6 +104,9 @@ class WindowCapture:
         return value
 
     def close(self):
+        if self._hdr is not None:
+            self._hdr.close()
+            return
         self.closed = True
         if not self.control.is_finished():
             self.control.stop()

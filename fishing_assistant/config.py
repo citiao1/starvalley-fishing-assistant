@@ -26,12 +26,16 @@ class AppSettings:
     master_enabled: bool = False
     bite_detection_enabled: bool = True
     auto_reel_enabled: bool = False
+    advanced_reel_enabled: bool = True
+    advanced_reel_target: str = "hybrid"
+    advanced_reel_color_policy: str = "three_color"
+    advanced_reel_click_interval_ms: int = 100
     auto_feed_enabled: bool = False
     preview_only: bool = True
     preview_enabled: bool = False
     pause_when_inactive: bool = True
-    confidence: float = 0.65
-    bite_action_confidence: float = 0.65
+    confidence: float = 0.30
+    bite_action_confidence: float = 0.30
     bite_confirm_frames: int = 1
     feed_confirm_frames: int = 3
     feed_min_interval_seconds: float = 0.80
@@ -46,6 +50,8 @@ class AppSettings:
     capture_source: str = "game_window"
     feed_regions: dict[str, list[float]] = field(default_factory=dict)
     capture_backend: str = "dxcam"
+    capture_color_mode: str = "auto"
+    hdr_brightness: int = 100
     static_onnx: bool = False
     window_probe_interval_seconds: float = 0.35
     opencv_threads: int = 1
@@ -129,6 +135,7 @@ def load_settings(paths: AppPaths) -> AppSettings:
         "master_enabled",
         "bite_detection_enabled",
         "auto_reel_enabled",
+        "advanced_reel_enabled",
         "auto_feed_enabled",
         "preview_only",
         "preview_enabled",
@@ -138,6 +145,10 @@ def load_settings(paths: AppPaths) -> AppSettings:
     ):
         defaults[key] = _coerce_bool(defaults[key], defaults[key])
     defaults["capture_backend"] = _safe_choice(defaults["capture_backend"], {"auto", "wgc", "mss", "dxcam"}, "auto")
+    defaults["capture_color_mode"] = _safe_choice(defaults["capture_color_mode"], {"auto", "hdr", "sdr"}, "auto")
+    defaults["hdr_brightness"] = _bounded_int(defaults["hdr_brightness"], 50, 150, 100)
+    defaults["advanced_reel_target"] = _safe_choice(defaults["advanced_reel_target"], {"hybrid", "line"}, "hybrid")
+    defaults["advanced_reel_color_policy"] = _safe_choice(defaults["advanced_reel_color_policy"], {"red_only", "three_color"}, "three_color")
     defaults["capture_source"] = _safe_choice(
         defaults["capture_source"],
         {"game_window", "monitor"},
@@ -176,6 +187,9 @@ def load_settings(paths: AppPaths) -> AppSettings:
         1,
         10,
         1,
+    )
+    defaults["advanced_reel_click_interval_ms"] = _bounded_int(
+        defaults["advanced_reel_click_interval_ms"], 50, 1000, 100,
     )
     defaults["feed_confirm_frames"] = _bounded_int(
         defaults["feed_confirm_frames"],

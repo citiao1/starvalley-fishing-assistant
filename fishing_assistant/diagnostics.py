@@ -23,7 +23,7 @@ def percentiles(samples):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True, choices=("capture_only", "inference_only", "capture_and_inference", "preview_only"))
+    parser.add_argument("--mode", required=True, choices=("capture_only", "inference_only", "capture_and_inference", "preview_only", "hdr_selftest"))
     parser.add_argument("--image", type=Path, help="Use a local fixture instead of the game")
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--fps", type=int, default=10, choices=range(1, 61))
@@ -33,6 +33,17 @@ def main(argv=None):
     parser.add_argument("--static", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if args.mode == "hdr_selftest":
+        output = args.output or Path.cwd() / "hdr_selftest.json"
+        try:
+            from .hdr_selftest import run
+            report = run()
+        except Exception as exc:
+            report = dict(mode=args.mode, status="error", error=repr(exc),
+                          screen_capture=False, game_input=False)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        return 0 if report["status"] == "ok" else 1
     if args.seconds <= 0 or (args.mode == "inference_only" and not args.image):
         parser.error("Supply positive --seconds and a local --image for inference_only")
     paths = AppPaths()

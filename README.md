@@ -2,14 +2,14 @@
 
 Windows 桌面钓鱼助手，支持上钩识别、自动收杆、自动喂食、实时监测和体力数字位置校准。使用 ONNX Runtime 进行推理，支持 DirectML / CPU。
 
-当前整合版为 **v0.1 UI 预发布版**：以最新 UI 版为基础，保留原版功能及修复版的采集、输入和模型修复。已通过离线自动测试；游戏内识别、掉帧影响和不同电脑上的兼容性仍待实测。
+当前正式版为 **v0.2**：加入高级收杆、鱼线范围锁定、后台实时监测和 HDR 画面转换。首次默认使用鱼线＋杆尾联合识别与三色策略。离线验证范围见发布记录；不同场景与电脑的识别效果仍需实测。
 
 ![助手首页](docs/界面预览/首页.jpg)
 
 ## 下载与安装
 
-- [v0.1 UI 版下载与更新说明](https://github.com/citiao1/starvalley-fishing-assistant/releases/tag/v0.1)
-- [直接下载单文件离线安装包](https://github.com/citiao1/starvalley-fishing-assistant/releases/download/v0.1/Starbay-Fishing-Setup.exe)
+- [v0.2 正式版下载与更新说明](https://github.com/citiao1/starvalley-fishing-assistant/releases/tag/v0.2)
+- [直接下载单文件离线安装包](https://github.com/citiao1/starvalley-fishing-assistant/releases/download/v0.2/Starbay-Fishing-Setup.exe)
 - [历史正式版 v1.1.4](https://github.com/citiao1/starvalley-fishing-assistant/releases/tag/v1.1.4)
 
 下载 `Starbay-Fishing-Setup.exe`，运行中文安装向导即可。安装包内含程序、模型、模板和运行库，无需自行安装 Python。桌面和开始菜单快捷方式默认勾选。普通安装离线完成；缺少系统媒体组件的 Windows N 版可能需要另外补装系统功能，见[离线安装包说明](docs/离线安装包.md)。
@@ -22,7 +22,7 @@ Windows 桌面钓鱼助手，支持上钩识别、自动收杆、自动喂食、
 4. 确认识别正确后，关闭“预览 / 仅识别”，按需打开总开关、自动收杆和自动喂食。
 5. 按 **F12** 紧急停止自动输入。解除急停需要停止并重新启动检测会话。
 
-首次启动总开关、自动收杆、自动喂食均关闭。程序只向当前前台的目标游戏窗口发送输入，不主动抢焦点。窗口最小化、失去前台或检测结果过期时，会暂停相关处理或拒绝动作。
+首次启动总开关、自动收杆、自动喂食均关闭。程序只向当前前台的目标游戏窗口发送输入，不主动抢焦点。失去前台时可继续实时监测，但自动输入立即停止；最小化或采集过期会暂停处理。
 
 ## 本版变化
 
@@ -34,7 +34,19 @@ Windows 桌面钓鱼助手，支持上钩识别、自动收杆、自动喂食、
 - 自动收杆和喂食独立开关，收杆优先；喂食根据识别状态变化确认，连续输入失败会暂停。
 - 单个 EXE 的离线安装器，支持快捷方式及旧版本设置继承。
 
-模型置信度与收杆置信度默认均为 **0.65**。前者过滤检测框，后者决定是否允许收杆；已有保存的有效设置会保留。饱食度数字的默认识别区域已同步当前游戏 HUD；自定义校准仍优先。喂食默认确认为 3 帧、最小间隔 0.80 秒、重试间隔 0.75 秒、失败上限 3 次，实际连续发送间隔不会短于最小间隔。默认采集和推理目标为 10 FPS、模型尺寸 768、关闭实时预览。Auto 推理比较 DirectML 与 CPU 耗时，不能保证消除游戏掉帧。完整记录见[版本整合说明](docs/版本整合说明.md)和[v0.1 发布记录](docs/release-summary-v0.1.md)。
+模型置信度与收杆置信度默认均为 **0.30**。前者过滤检测框，后者决定是否允许收杆；已有保存的有效设置会保留。饱食度数字的默认识别区域已同步当前游戏 HUD；自定义校准仍优先。喂食默认确认为 3 帧、最小间隔 0.80 秒、重试间隔 0.75 秒、失败上限 3 次，实际连续发送间隔不会短于最小间隔。默认采集和推理目标为 10 FPS、模型尺寸 768、关闭实时预览。Auto 推理比较 DirectML 与 CPU 耗时，不能保证消除游戏掉帧。完整记录见[版本整合说明](docs/版本整合说明.md)和[v0.2 发布记录](docs/release-summary-v0.2.md)。
+
+## 高级收杆与蓝框
+
+默认“鱼线优先＋杆尾补充”，也可选“仅鱼线”；纯杆尾选项已移除。默认三色策略：白色、黄色长按，红色按可调间隔连点，无法确认时松开。可选“只检测红线”，其规则为未确认红色时默认长按。连点首次默认 100ms，范围 50–1000ms。
+
+确认高级图标后，每轮先固定长按 **1.2 秒**，这段时间忽略颜色与鱼线漏检；失焦、急停、图标消失或采集过期仍松开。稳定识别鱼线 **500ms** 后，以蓝框固定本轮检测大范围，框外候选不参与鱼线识别；漏检和颜色变化不会拖动蓝框。高级图标连续消失 500ms 后，下一轮重新确定范围。原窄带鱼线遮罩及其开关已删除，蓝框继续保留。
+
+## 从 v0.1 升级
+
+退出旧助手，运行 v0.2 安装包并选择原安装根目录。安装器将程序及依赖放入 `v0.2`，从同目录的 `v0.1` 继承设置和校准，更新快捷方式；旧版目录留作回退。没有旧版则全新安装，重复安装 v0.2 会覆盖程序文件并保留设置。误选包含助手程序的 `v0.1` 子目录时，向导自动改回上一级根目录，避免嵌套安装。
+
+升级保留原有有效参数，因此已保存的置信度、颜色策略可能不同于新默认值。旧“纯杆尾”设置自动转为联合模式，旧遮罩字段忽略并在保存时移除。
 
 ## 从源码运行
 
@@ -54,10 +66,10 @@ DirectML 运行库也包含 CPU provider。CUDA 路径为实验选项，应在�
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\build_exe_onnx.ps1 -Provider auto -PythonExe .\.venv\Scripts\python.exe -DistPath 发布版 -KeepBuild
 $env:INNO_ISCC = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-.\.venv\Scripts\python.exe release_tools/build_release.py v0.1
+.\.venv\Scripts\python.exe release_tools/build_release.py v0.2
 ```
 
-制作安装器需要 Inno Setup 6.7.3 或更高版本。输出为 `发布版/Release/v0.1/Starbay-Fishing-Setup.exe`；将安装器上传到 GitHub Release，不要提交到源码 Git 历史。PyInstaller 构建脚本会过滤 Poppler 路径并检查 ICU DLL。详见[安装包制作说明](docs/离线安装包.md)。
+制作安装器需要 Inno Setup 6.7.3 或更高版本。输出为 `发布版/Release/v0.2/Starbay-Fishing-Setup.exe`；将安装器上传到 GitHub Release，不要提交到源码 Git 历史。PyInstaller 构建脚本会过滤 Poppler 路径并检查 ICU DLL。详见[安装包制作说明](docs/离线安装包.md)。
 
 ## 排障
 
