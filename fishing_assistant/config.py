@@ -30,8 +30,8 @@ class AppSettings:
     preview_only: bool = True
     preview_enabled: bool = False
     pause_when_inactive: bool = True
-    confidence: float = 0.05
-    bite_action_confidence: float = 0.15
+    confidence: float = 0.65
+    bite_action_confidence: float = 0.65
     bite_confirm_frames: int = 1
     feed_confirm_frames: int = 3
     feed_min_interval_seconds: float = 0.35
@@ -164,12 +164,12 @@ def load_settings(paths: AppPaths) -> AppSettings:
         },
         "sendinput_scan",
     )
-    defaults["confidence"] = _bounded_float(defaults["confidence"], 0.005, 0.99, 0.05)
+    defaults["confidence"] = _bounded_float(defaults["confidence"], 0.005, 0.99, AppSettings.confidence)
     defaults["bite_action_confidence"] = _bounded_float(
         defaults["bite_action_confidence"],
         0.02,
         0.99,
-        0.15,
+        AppSettings.bite_action_confidence,
     )
     defaults["bite_confirm_frames"] = _bounded_int(
         defaults["bite_confirm_frames"],
