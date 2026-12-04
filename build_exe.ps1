@@ -21,6 +21,9 @@ $pyinstallerCache = Join-Path $root "build\.pyinstaller-cache"
 New-Item -ItemType Directory -Force -Path $pyinstallerCache | Out-Null
 $previousPyInstallerConfig = $env:PYINSTALLER_CONFIG_DIR
 $env:PYINSTALLER_CONFIG_DIR = $pyinstallerCache
+$versionFile = Join-Path $root "build\version-info.txt"
+& $python (Join-Path $root "release_tools\write_version_info.py") $versionFile
+if ($LASTEXITCODE -ne 0) { throw "Failed to write executable version metadata" }
 $pyinstallerArgs = @(
     "--noconfirm",
     "--clean",
@@ -28,6 +31,7 @@ $pyinstallerArgs = @(
     "--uac-admin",
     "--name", $name,
     "--icon", "assets\app_icon.ico",
+    "--version-file", $versionFile,
     "--add-data", "runs\fishing_yolo11n_v1\weights\best.pt;models",
     "--add-data", "templates;templates",
     "--add-data", "assets\app_icon.ico;assets",

@@ -2,14 +2,14 @@
 
 Windows 桌面钓鱼助手，支持上钩识别、自动收杆、自动喂食、实时监测和体力数字位置校准。使用 ONNX Runtime 进行推理，支持 DirectML / CPU。
 
-当前整合版为 **v1.2.1 UI 预发布版**：以最新 UI 版为基础，保留原版功能及修复版的采集、输入和模型修复。已通过离线自动测试；游戏内识别、掉帧影响和不同电脑上的兼容性仍待实测。
+当前整合版为 **v0.1 UI 预发布版**：以最新 UI 版为基础，保留原版功能及修复版的采集、输入和模型修复。已通过离线自动测试；游戏内识别、掉帧影响和不同电脑上的兼容性仍待实测。
 
 ![助手首页](docs/界面预览/首页.jpg)
 
 ## 下载与安装
 
-- [v1.2.1 UI 版下载与更新说明](https://github.com/citiao1/starvalley-fishing-assistant/releases/tag/v1.2.1)
-- [直接下载单文件离线安装包](https://github.com/citiao1/starvalley-fishing-assistant/releases/download/v1.2.1/Starbay-Fishing-Setup.exe)
+- [v0.1 UI 版下载与更新说明](https://github.com/citiao1/starvalley-fishing-assistant/releases/tag/v0.1)
+- [直接下载单文件离线安装包](https://github.com/citiao1/starvalley-fishing-assistant/releases/download/v0.1/Starbay-Fishing-Setup.exe)
 - [历史正式版 v1.1.4](https://github.com/citiao1/starvalley-fishing-assistant/releases/tag/v1.1.4)
 
 下载 `Starbay-Fishing-Setup.exe`，运行中文安装向导即可。安装包内含程序、模型、模板和运行库，无需自行安装 Python。桌面和开始菜单快捷方式默认勾选。普通安装离线完成；缺少系统媒体组件的 Windows N 版可能需要另外补装系统功能，见[离线安装包说明](docs/离线安装包.md)。
@@ -34,7 +34,7 @@ Windows 桌面钓鱼助手，支持上钩识别、自动收杆、自动喂食、
 - 自动收杆和喂食独立开关，收杆优先；喂食根据识别状态变化确认，连续输入失败会暂停。
 - 单个 EXE 的离线安装器，支持快捷方式及旧版本设置继承。
 
-模型置信度与收杆置信度默认均为 **0.65**。前者过滤检测框，后者决定是否允许收杆；已有保存的有效设置会保留。饱食度数字的默认识别区域已同步当前游戏 HUD；自定义校准仍优先。喂食默认确认为 3 帧、最小间隔 0.80 秒、重试间隔 0.75 秒、失败上限 3 次，实际连续发送间隔不会短于最小间隔。默认采集和推理目标为 10 FPS、模型尺寸 768、关闭实时预览。Auto 推理比较 DirectML 与 CPU 耗时，不能保证消除游戏掉帧。完整记录见[版本整合说明](docs/版本整合说明.md)和[v1.2.1 发布记录](docs/release-summary-v1.2.1.md)。
+模型置信度与收杆置信度默认均为 **0.65**。前者过滤检测框，后者决定是否允许收杆；已有保存的有效设置会保留。饱食度数字的默认识别区域已同步当前游戏 HUD；自定义校准仍优先。喂食默认确认为 3 帧、最小间隔 0.80 秒、重试间隔 0.75 秒、失败上限 3 次，实际连续发送间隔不会短于最小间隔。默认采集和推理目标为 10 FPS、模型尺寸 768、关闭实时预览。Auto 推理比较 DirectML 与 CPU 耗时，不能保证消除游戏掉帧。完整记录见[版本整合说明](docs/版本整合说明.md)和[v0.1 发布记录](docs/release-summary-v0.1.md)。
 
 ## 从源码运行
 
@@ -54,10 +54,10 @@ DirectML 运行库也包含 CPU provider。CUDA 路径为实验选项，应在�
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\build_exe_onnx.ps1 -Provider auto -PythonExe .\.venv\Scripts\python.exe -DistPath 发布版 -KeepBuild
 $env:INNO_ISCC = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-.\.venv\Scripts\python.exe release_tools/build_release.py v1.2.1
+.\.venv\Scripts\python.exe release_tools/build_release.py v0.1
 ```
 
-制作安装器需要 Inno Setup 6.7.3 或更高版本。输出为 `发布版/Release/v1.2.1/Starbay-Fishing-Setup.exe`；将安装器上传到 GitHub Release，不要提交到源码 Git 历史。PyInstaller 构建脚本会过滤 Poppler 路径并检查 ICU DLL。详见[安装包制作说明](docs/离线安装包.md)。
+制作安装器需要 Inno Setup 6.7.3 或更高版本。输出为 `发布版/Release/v0.1/Starbay-Fishing-Setup.exe`；将安装器上传到 GitHub Release，不要提交到源码 Git 历史。PyInstaller 构建脚本会过滤 Poppler 路径并检查 ICU DLL。详见[安装包制作说明](docs/离线安装包.md)。
 
 ## 排障
 

@@ -5,8 +5,8 @@
 AppId=Starbay.Fishing.Assistant
 AppName={#Product}
 AppVersion={#Version}
-VersionInfoVersion={#Version}.0
-AppVerName={#Product} {#Version}
+VersionInfoVersion={#FileVersion}
+AppVerName={#Product} v{#Version}
 DefaultDirName={localappdata}\Programs\{#Product}
 DisableDirPage=no
 DisableProgramGroupPage=yes

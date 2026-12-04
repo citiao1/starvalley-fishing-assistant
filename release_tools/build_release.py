@@ -20,15 +20,17 @@ def compile_setup(tag, portable, tmp, output):
                 ROOT / "build/inno/nuget673/tools/ISCC.exe")
     if not Path(compiler).is_file():
         raise FileNotFoundError("请安装 Inno Setup 6.7.3 或更高版本，并用 INNO_ISCC 指定 ISCC.exe")
+    file_version = ".".join((tag[1:].split(".") + ["0"] * 4)[:4])
     subprocess.run([str(compiler), "/Qp", f"/O{output}", f"/DVersion={tag[1:]}",
+                    f"/DFileVersion={file_version}",
                     f"/DPortable={portable}",
                     f"/DCleanSettings={clean_settings}", f"/DReceipt={receipt}",
                     str(ROOT / "release_tools/Starbay.iss")], check=True)
 
 
 def build(tag, setup_only=False):
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-        raise ValueError("标签格式应为 v主版本.次版本.修订号")
+    if not re.fullmatch(r"v\d+\.\d+(?:\.\d+)?", tag):
+        raise ValueError("标签格式应为 v主版本.次版本 或 v主版本.次版本.修订号")
     portable = ROOT / "发布版" / NAME
     exe = portable / (NAME + ".exe")
     releases = ROOT / "发布版/Release"
