@@ -438,7 +438,9 @@ class MainWindow(QMainWindow):
                    ("高级颜色策略",self.advanced_color_policy),
                    ("收杆冷却 · 秒",self.reel_cooldown),("确认红 0 · 帧",self.feed_confirm),
                    ("喂食间隔 · 秒",self.feed_min_interval),("喂食重试 · 秒",self.feed_retry_interval),
-                   ("连续失败上限",self.feed_failure_limit),("输入方式",self.input_method))
+                   ("连续失败上限",self.feed_failure_limit),("输入方式",self.input_method),
+                   ("跑图海面方向",self.patrol_water_side),("跑图转向灵敏度",self.patrol_turn_sensitivity),
+                   ("跑图卡死超时 · 秒",self.patrol_stuck_timeout))
         for i, (title,symbol,rows) in enumerate((("屏幕采集","monitor",capture),("模型与推理","orbit",model),("动作参数","keys",actions))):
             inner = QWidget()
             grid = QHBoxLayout(inner)
@@ -455,8 +457,11 @@ class MainWindow(QMainWindow):
                 side.addWidget(self.bite_detection)
                 form_rows(side,(("模型置信度",self.confidence),("结果有效期 · 秒",self.result_max_age)))
             else:
-                for switch in (self.preview_only,self.master,self.auto_reel,self.auto_feed):
+                for switch in (self.preview_only,self.master,self.auto_reel,self.auto_feed,self.auto_patrol,self.patrol_sprint):
                     side.addWidget(switch)
+                self.patrol_status = label("自动跑图：未开启", "muted")
+                self.patrol_status.setWordWrap(True)
+                side.addWidget(self.patrol_status)
                 side.addWidget(self.advanced_reel)
                 self.advanced_note = label("白 / 黄长按，红色连点\n默认竿尾与鱼线联合识别，冲突需确认\n需开启自动收杆；仅支持 16:9 画面", "muted")
                 self.advanced_note.setWordWrap(True)
@@ -525,11 +530,27 @@ class MainWindow(QMainWindow):
         self.advanced_click_interval.setToolTip("红线时两次按下左键之间的间隔；100 ms 为每秒约 10 次。更改自动保存。")
         self.advanced_click_interval.valueChanged.connect(self._settings_changed)
         self.auto_feed = Switch("自动喂食（Z）")
+        self.auto_patrol = Switch("自动跑图（实验）")
+        self.auto_patrol.setToolTip("沿海岸线视觉巡航（WASD + 鼠标水平转向）；遇上钩/收杆/喂食自动停步让路。")
+        self.patrol_sprint = Switch("跑图时自动疾跑 (Shift)")
+        self.patrol_water_side = ComboBox()
+        self.patrol_water_side.addItem("自动识别海面侧（推荐）", "auto")
+        self.patrol_water_side.addItem("海面在左侧（逆时针）", "left")
+        self.patrol_water_side.addItem("海面在右侧（顺时针）", "right")
+        self.patrol_water_side.currentIndexChanged.connect(self._settings_changed)
+        self.patrol_turn_sensitivity = QDoubleSpinBox()
+        self.patrol_turn_sensitivity.setRange(0.2, 3.0)
+        self.patrol_turn_sensitivity.setSingleStep(0.1)
+        self.patrol_turn_sensitivity.setDecimals(1)
+        self.patrol_stuck_timeout = QDoubleSpinBox()
+        self.patrol_stuck_timeout.setRange(1.0, 8.0)
+        self.patrol_stuck_timeout.setSingleStep(0.5)
+        self.patrol_stuck_timeout.setDecimals(1)
         self.preview_only = Switch("仅识别模式")
         self.preview_enabled = Switch("显示实时预览")
         self.pause_when_inactive = Switch("关闭预览时，游戏失焦则暂停")
         self.pause_when_inactive.setToolTip("实时预览开启时始终继续窗口监测；关闭预览后按此开关决定是否暂停。")
-        for control in (self.master,self.bite_detection,self.auto_reel,self.auto_feed,self.preview_only,self.preview_enabled,self.pause_when_inactive):
+        for control in (self.master,self.bite_detection,self.auto_reel,self.auto_feed,self.auto_patrol,self.patrol_sprint,self.preview_only,self.preview_enabled,self.pause_when_inactive):
             control.toggled.connect(self._settings_changed)
         self.confidence = QDoubleSpinBox()
         self.confidence.setRange(0.005, 0.99)
@@ -625,6 +646,8 @@ class MainWindow(QMainWindow):
             self.opencv_threads,
             self.yolo_imgsz,
             self.reel_cooldown,
+            self.patrol_turn_sensitivity,
+            self.patrol_stuck_timeout,
         ):
             widget.valueChanged.connect(self._settings_changed)
         for widget in (self.monitor_index, self.capture_device_index, self.onnx_device_id):
@@ -645,6 +668,11 @@ class MainWindow(QMainWindow):
         self.advanced_color_policy.setCurrentIndex(max(0,self.advanced_color_policy.findData(self.settings.advanced_reel_color_policy)))
         self.advanced_click_interval.setValue(self.settings.advanced_reel_click_interval_ms)
         self.auto_feed.setChecked(self.settings.auto_feed_enabled)
+        self.auto_patrol.setChecked(self.settings.auto_patrol_enabled)
+        self.patrol_sprint.setChecked(self.settings.patrol_sprint_enabled)
+        self.patrol_water_side.setCurrentIndex(max(0, self.patrol_water_side.findData(self.settings.patrol_water_side)))
+        self.patrol_turn_sensitivity.setValue(self.settings.patrol_turn_sensitivity)
+        self.patrol_stuck_timeout.setValue(self.settings.patrol_stuck_timeout_seconds)
         self.preview_only.setChecked(self.settings.preview_only)
         self.preview_enabled.setChecked(self.settings.preview_enabled)
         self.pause_when_inactive.setChecked(self.settings.pause_when_inactive)
@@ -717,6 +745,11 @@ class MainWindow(QMainWindow):
             advanced_reel_color_policy=str(self.advanced_color_policy.currentData()),
             advanced_reel_click_interval_ms=self.advanced_click_interval.value(),
             auto_feed_enabled=self.auto_feed.isChecked(),
+            auto_patrol_enabled=self.auto_patrol.isChecked(),
+            patrol_water_side=str(self.patrol_water_side.currentData()),
+            patrol_sprint_enabled=self.patrol_sprint.isChecked(),
+            patrol_turn_sensitivity=self.patrol_turn_sensitivity.value(),
+            patrol_stuck_timeout_seconds=self.patrol_stuck_timeout.value(),
             preview_only=self.preview_only.isChecked(),
             preview_enabled=self.preview_enabled.isChecked(),
             pause_when_inactive=self.pause_when_inactive.isChecked(),
@@ -834,7 +867,8 @@ class MainWindow(QMainWindow):
         self.master.setChecked(False)
         self.auto_reel.setChecked(False)
         self.auto_feed.setChecked(False)
-        self._on_log("warning", "紧急停止：已关闭总开关、自动收杆和自动喂食")
+        self.auto_patrol.setChecked(False)
+        self._on_log("warning", "紧急停止：已关闭总开关、自动收杆、自动喂食和自动跑图")
 
     @Slot()
     def _on_frame(self) -> None:
@@ -898,6 +932,17 @@ class MainWindow(QMainWindow):
             + (f"\n竿尾：{colors.get(advanced.get('rod_color'), '未知')} / "
                f"鱼线：{colors.get(advanced.get('line_color'), '未知')}"
                if advanced.get("target") == "hybrid" else ""))
+        patrol = metrics.get("patrol", {})
+        if patrol.get("enabled"):
+            self.patrol_status.setText(
+                f"自动跑图：{patrol.get('reason', '运行中')} · "
+                f"海面={patrol.get('resolved_side', '?')} · "
+                f"按键={patrol.get('keys', '-')} · "
+                f"转向={int(patrol.get('yaw_dx') or 0):+d} · "
+                f"位移={float(patrol.get('motion_px', 0.0)):.1f}"
+            )
+        else:
+            self.patrol_status.setText("自动跑图：未开启")
         self.action_value.setText(metrics["last_action"])
         source = metrics["capture_source"]
         if source == "monitor":

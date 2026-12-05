@@ -27,6 +27,7 @@ from .feed_region import pixel_region
 from .feed_state import FeedStateMachine
 from .input_control import TargetWindowInfo, WindowsInputController
 from .onnx_detector import OnnxBiteDetector
+from .patrol import PatrolRuntime
 
 
 @dataclass
@@ -52,16 +53,19 @@ def _needs_frame_processing(settings: AppSettings) -> bool:
     return bool(
         settings.bite_detection_enabled
         or settings.auto_feed_enabled
+        or settings.auto_patrol_enabled
         or settings.preview_enabled
         or (settings.auto_reel_enabled and settings.advanced_reel_enabled)
     )
 
 
 def _capture_rate(settings: AppSettings) -> float:
-    # Advanced line transitions need fresh frames; YOLO keeps its own FPS limit.
-    return max(settings.capture_fps, 30.0) if (
-        settings.auto_reel_enabled and settings.advanced_reel_enabled
-    ) else settings.capture_fps
+    # Advanced line transitions need fresh frames; patrol needs >=15 FPS for smooth steering.
+    if settings.auto_reel_enabled and settings.advanced_reel_enabled:
+        return max(settings.capture_fps, 30.0)
+    if settings.auto_patrol_enabled:
+        return max(settings.capture_fps, 15.0)
+    return settings.capture_fps
 
 
 def _capture_options(settings: AppSettings) -> dict:
@@ -593,6 +597,7 @@ class DetectionWorker(QObject):
         self._advanced = AdvancedReelRuntime(self._input, paths.resources / "templates")
         self._logger = SessionLogger(paths.log_file)
         self._bite_streak = 0
+        self._patrol = PatrolRuntime(self._input)
         self._feed_state = FeedStateMachine(
             settings.feed_confirm_frames,
             settings.feed_min_interval_seconds,
@@ -659,6 +664,8 @@ class DetectionWorker(QObject):
         with self._settings_lock:
             self._pending_settings = replace(settings)
         self._advanced.suspend()
+        self._patrol.suspend("等待游戏画面")
+        self._patrol.suspend("设置更新")
 
     def _apply_pending_settings_if_idle(self) -> None:
         if self._inference_future is not None:
@@ -691,6 +698,7 @@ class DetectionWorker(QObject):
                 "capture_device_index",
                 "auto_reel_enabled",
                 "advanced_reel_enabled",
+                "auto_patrol_enabled",
                 "preview_enabled",
                 "capture_color_mode",
                 "hdr_brightness",
@@ -772,7 +780,9 @@ class DetectionWorker(QObject):
             master_enabled=False,
             auto_reel_enabled=False,
             auto_feed_enabled=False,
+            auto_patrol_enabled=False,
         )
+        self._patrol.suspend("紧急停止")
         self._bite_streak = 0
         self._feed_state.reset()
         self._set_status("紧急停止：输入已锁定")
@@ -804,6 +814,19 @@ class DetectionWorker(QObject):
         )
         self._drain_advanced_events()
 
+    def _sync_patrol(self):
+        self._patrol.configure(
+            enabled=self.settings.auto_patrol_enabled,
+            allowed=(self.settings.master_enabled and not self.settings.preview_only
+                     and self._activity_state == GAME_ACTIVE
+                     and self._pending_settings is None and not self._stop_event.is_set()),
+            water_side=self.settings.patrol_water_side,
+            sprint_enabled=self.settings.patrol_sprint_enabled,
+            turn_sensitivity=self.settings.patrol_turn_sensitivity,
+            stuck_timeout_seconds=self.settings.patrol_stuck_timeout_seconds,
+            method=self.settings.input_method,
+        )
+
     def _drain_advanced_events(self):
         events=self._advanced.drain_events()
         if isinstance(events,list):
@@ -813,6 +836,8 @@ class DetectionWorker(QObject):
         # Never replace a failed HWND capture with a desktop screenshot: it
         # could contain the assistant or another app covering the game.
         self._advanced.suspend()
+        self._patrol.suspend("等待游戏画面")
+        self._patrol.suspend("设置更新")
         self._submitted_region = None
         self._capture.pause()
         self._set_status("实时监测等待游戏窗口画面（输入已暂停）")
@@ -941,6 +966,27 @@ class DetectionWorker(QObject):
                 )
             self._log("info", self._bite.load(), force=True)
             onnx_load_ms = (time.perf_counter() - model_started) * 1000
+            self._landmark_detector = None
+            landmark_model_path = self.paths.patrol_landmark_model_path
+            if self.settings.inference_backend == "onnx" and landmark_model_path.exists():
+                try:
+                    self._landmark_detector = OnnxBiteDetector(
+                        landmark_model_path,
+                        confidence=0.40,
+                        image_size=512,
+                        use_cuda=self.settings.use_cuda,
+                        dll_search_paths=dll_search_paths,
+                        execution_provider=self.settings.onnx_provider,
+                        device_id=self.settings.onnx_device_id,
+                    )
+                    if all(self._capture.size):
+                        self._landmark_detector.frame_size = self._capture.size
+                    self._log("info", f"巡航地标模型: {self._landmark_detector.load()}", force=True)
+                    self._patrol.set_landmark_detector(self._landmark_detector)
+                except Exception as exc:
+                    self._landmark_detector = None
+                    self._patrol.set_landmark_detector(None)
+                    self._log("warning", f"巡航地标模型加载失败，将仅使用海岸线视觉: {exc}", force=True)
             warmup_started = time.perf_counter()
             warmup = getattr(self._bite, "warmup", None)
             warmup_ms = float(warmup()) if callable(warmup) else 0.0
@@ -989,6 +1035,7 @@ class DetectionWorker(QObject):
                 loop_now = time.monotonic()
                 self.service_controls()
                 self._sync_advanced()
+                self._sync_patrol()
                 if not _needs_frame_processing(self.settings):
                     if self._capture.is_started:
                         self._capture.pause()
@@ -999,6 +1046,7 @@ class DetectionWorker(QObject):
                 target_info = self._input.refresh_target()
                 self._update_activity_state(target_info)
                 self._sync_advanced()
+                self._sync_patrol()
                 if target_info.description != self._last_window_description:
                     self._last_window_description = target_info.description
                     if target_info.valid:
@@ -1111,6 +1159,20 @@ class DetectionWorker(QObject):
                 self._capture_frames += 1
                 self._capture_times.append(time.monotonic())
                 self._advanced.submit(frame, acquired_at)
+                if self.settings.auto_patrol_enabled:
+                    yield_reason = ""
+                    if self._advanced.busy:
+                        yield_reason = "高级收杆中"
+                    elif self._latest_boxes or self._bite_streak > 0:
+                        yield_reason = "检测到上钩"
+                    elif now < self._next_reel_at:
+                        yield_reason = "收杆冷却中"
+                    elif self.settings.auto_feed_enabled and (
+                        self._latest_feed_label == "zero"
+                        or self._feed_state.state in {"SENDING", "WAIT_RECOVER"}
+                    ):
+                        yield_reason = "自动喂食中"
+                    self._patrol.update(frame, now, yield_reason=yield_reason)
 
                 inference_interval = 1.0 / max(1.0, self.settings.inference_fps)
                 preview_interval = 1.0 / max(
@@ -1200,6 +1262,9 @@ class DetectionWorker(QObject):
             self._log("error", f"{type(exc).__name__}: {exc}", force=True)
         finally:
             self._advanced.close()
+            self._patrol.set_landmark_detector(None)
+            self._patrol.close()
+            self._landmark_detector = None
             self._drain_advanced_events()
             if self._capture is not None:
                 self._capture.close()
@@ -1239,6 +1304,7 @@ class DetectionWorker(QObject):
     def request_stop(self) -> None:
         self._stop_event.set()
         self._advanced.suspend()
+        self._patrol.suspend("已请求停止")
 
     def request_emergency_stop(self) -> None:
         self._emergency_requested.set()
@@ -1326,6 +1392,8 @@ class DetectionWorker(QObject):
         self._feed_state.zero_streak = 0
         if state != GAME_ACTIVE:
             self._advanced.suspend()
+        self._patrol.suspend("等待游戏画面")
+        self._patrol.suspend("设置更新")
         messages = {
             GAME_ACTIVE: "游戏窗口已在前台，继续采集和识别",
             GAME_INACTIVE: ("游戏失焦：继续实时监测，自动输入已暂停"
@@ -1559,6 +1627,7 @@ class DetectionWorker(QObject):
                 "input_result": self._input.last_result,
                 "feed_state": self._feed_state.state,
                 "advanced_reel": self._advanced.snapshot(),
+                "patrol": self._patrol.snapshot(),
                 "onnx_input": getattr(self._bite, "input_shape", ()),
                 "onnx_device": getattr(self._bite, "device", "未知"),
                 "onnx_device_id": getattr(self._bite, "device_id", 0),
@@ -1664,6 +1733,76 @@ class DetectionWorker(QObject):
             1,
             cv2.LINE_AA,
         )
+        patrol = (
+            self._patrol.snapshot()
+            if getattr(self, "_patrol", None) is not None
+            else {}
+        )
+        if patrol.get("enabled"):
+            h_img, w_img = annotated.shape[:2]
+            for lm in patrol.get("landmarks", ()) or ():
+                box = lm.get("box")
+                if not box or len(box) != 4:
+                    continue
+                lx1 = max(0, min(w_img - 1, round(float(box[0]) * scale_x)))
+                ly1 = max(0, min(h_img - 1, round(float(box[1]) * scale_y)))
+                lx2 = max(0, min(w_img - 1, round(float(box[2]) * scale_x)))
+                ly2 = max(0, min(h_img - 1, round(float(box[3]) * scale_y)))
+                lm_label = str(lm.get("label", "landmark"))
+                lm_conf = float(lm.get("confidence", 0.0))
+                lm_color = (30, 165, 255) if lm_label == "pier" else (60, 60, 255)
+                cv2.rectangle(annotated, (lx1, ly1), (lx2, ly2), lm_color, 2)
+                cv2.putText(
+                    annotated,
+                    f"{lm_label} {lm_conf:.2f}",
+                    (lx1, max(20, ly1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.50,
+                    lm_color,
+                    1,
+                    cv2.LINE_AA,
+                )
+            shore_top_x = patrol.get("shore_top_x")
+            shore_bot_x = patrol.get("shore_bot_x")
+            target_x = patrol.get("target_x")
+            shore_x = patrol.get("shore_x")
+            if isinstance(shore_top_x, (int, float)) and isinstance(shore_bot_x, (int, float)):
+                cv2.line(
+                    annotated,
+                    (max(0, min(w_img - 1, round(float(shore_top_x) * w_img))), round(h_img * 0.31)),
+                    (max(0, min(w_img - 1, round(float(shore_bot_x) * w_img))), round(h_img * 0.66)),
+                    (255, 220, 60),
+                    2,
+                )
+            elif isinstance(shore_x, (int, float)):
+                sx_px = max(0, min(w_img - 1, round(float(shore_x) * w_img)))
+                cv2.line(annotated, (sx_px, round(h_img * 0.22)), (sx_px, round(h_img * 0.68)), (255, 220, 60), 2)
+            if isinstance(target_x, (int, float)):
+                tx_px = max(0, min(w_img - 1, round(float(target_x) * w_img)))
+                cv2.circle(annotated, (tx_px, round(h_img * 0.455)), 6, (80, 255, 120), -1)
+            yaw_dx = int(patrol.get("yaw_dx") or 0)
+            cx_bot, cy_bot = w_img // 2, round(h_img * 0.88)
+            tip_x = max(20, min(w_img - 20, cx_bot + yaw_dx * 3))
+            tip_y = cy_bot - (24 if "W" in str(patrol.get("keys", "")) else 0)
+            arrow_color = (80, 240, 140) if patrol.get("state") == "patrol" else (80, 190, 255)
+            cv2.arrowedLine(annotated, (cx_bot, cy_bot), (tip_x, tip_y), arrow_color, 2, tipLength=0.3)
+            label_text = (
+                f"PATROL [{patrol.get('resolved_side', '?')}] {patrol.get('state')} "
+                f"L={float(patrol.get('left_water', 0.0)):.2f} "
+                f"C={float(patrol.get('center_water', 0.0)):.2f} "
+                f"R={float(patrol.get('right_water', 0.0)):.2f} "
+                f"keys={patrol.get('keys', '-')} yaw={yaw_dx:+d} mot={float(patrol.get('motion_px', 0.0)):.1f}"
+            )
+            cv2.putText(
+                annotated,
+                label_text,
+                (12, h_img - 14),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                arrow_color,
+                1,
+                cv2.LINE_AA,
+            )
         return annotated
 
     @staticmethod

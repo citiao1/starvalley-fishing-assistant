@@ -31,6 +31,11 @@ class AppSettings:
     advanced_reel_color_policy: str = "three_color"
     advanced_reel_click_interval_ms: int = 100
     auto_feed_enabled: bool = False
+    auto_patrol_enabled: bool = False
+    patrol_water_side: str = "auto"
+    patrol_sprint_enabled: bool = True
+    patrol_turn_sensitivity: float = 1.0
+    patrol_stuck_timeout_seconds: float = 2.0
     preview_only: bool = True
     preview_enabled: bool = False
     pause_when_inactive: bool = True
@@ -90,6 +95,13 @@ class AppPaths:
             return bundled
         return self.root / "models" / "best.onnx"
 
+    @property
+    def patrol_landmark_model_path(self) -> Path:
+        bundled = self.resources / "models" / "patrol_landmarks.onnx"
+        if bundled.exists():
+            return bundled
+        return self.root / "models" / "patrol_landmarks.onnx"
+
     def selected_model(self, settings: AppSettings) -> Path:
         if settings.inference_backend != "onnx":
             return self.model_path
@@ -137,6 +149,8 @@ def load_settings(paths: AppPaths) -> AppSettings:
         "auto_reel_enabled",
         "advanced_reel_enabled",
         "auto_feed_enabled",
+        "auto_patrol_enabled",
+        "patrol_sprint_enabled",
         "preview_only",
         "preview_enabled",
         "pause_when_inactive",
@@ -257,6 +271,15 @@ def load_settings(paths: AppPaths) -> AppSettings:
     )
     defaults["onnx_device_id"] = _bounded_int(defaults["onnx_device_id"], 0, 16, 1)
     defaults["yolo_imgsz"] = _bounded_int(defaults["yolo_imgsz"], 320, 1280, 768)
+    defaults["patrol_water_side"] = _safe_choice(
+        defaults["patrol_water_side"], {"auto", "left", "right"}, "auto"
+    )
+    defaults["patrol_turn_sensitivity"] = _bounded_float(
+        defaults["patrol_turn_sensitivity"], 0.2, 3.0, 1.0
+    )
+    defaults["patrol_stuck_timeout_seconds"] = _bounded_float(
+        defaults["patrol_stuck_timeout_seconds"], 1.0, 8.0, 2.0
+    )
     defaults["feed_regions"] = valid_profiles(defaults["feed_regions"])
     return AppSettings(**defaults)
 

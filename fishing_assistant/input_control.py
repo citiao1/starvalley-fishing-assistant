@@ -99,12 +99,20 @@ class WindowsInputController:
     TARGET_PROCESS_NAMES = {"petitplanet.exe"}
     INPUT_MOUSE = 0
     INPUT_KEYBOARD = 1
+    MOUSEEVENTF_MOVE = 0x0001
     MOUSEEVENTF_LEFTDOWN = 0x0002
     MOUSEEVENTF_LEFTUP = 0x0004
+    MOUSEEVENTF_RIGHTDOWN = 0x0008
+    MOUSEEVENTF_RIGHTUP = 0x0010
     KEYEVENTF_KEYUP = 0x0002
     KEYEVENTF_SCANCODE = 0x0008
     MAPVK_VK_TO_VSC = 0
+    VK_W = 0x57
+    VK_A = 0x41
+    VK_S = 0x53
+    VK_D = 0x44
     VK_Z = 0x5A
+    VK_SHIFT = 0x10
     KEY_HOLD_SECONDS = 0.075
     PRIORITY_KEYS = (
         0x57,  # W
@@ -131,7 +139,10 @@ class WindowsInputController:
     WM_CHAR = 0x0102
     WM_LBUTTONDOWN = 0x0201
     WM_LBUTTONUP = 0x0202
+    WM_RBUTTONDOWN = 0x0204
+    WM_RBUTTONUP = 0x0205
     MK_LBUTTON = 0x0001
+    MK_RBUTTON = 0x0002
     WA_ACTIVE = 1
     SW_RESTORE = 9
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -142,6 +153,8 @@ class WindowsInputController:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._held_mouse = None
+        self._held_right_mouse = None
+        self._held_keys: dict[int, tuple[str, int]] = {}
         self._emergency_stop = threading.Event()
         self._target_hwnd = wintypes.HWND(0)
         self._target_description = "未绑定"
@@ -550,6 +563,7 @@ class WindowsInputController:
     def trigger_emergency_stop(self) -> None:
         self._emergency_stop.set()
         self.left_up()
+        self.release_movement_inputs()
 
     @property
     def emergency_stopped(self) -> bool:
@@ -857,3 +871,230 @@ class WindowsInputController:
             if method == "postmessage":
                 return self._post_click()
             return self._sendinput_click()
+
+    @property
+    def held_movement_keys(self) -> frozenset[int]:
+        with self._lock:
+            return frozenset(self._held_keys)
+
+    @property
+    def right_button_held(self) -> bool:
+        return getattr(self, "_held_right_mouse", None) is not None
+
+    def key_down(self, virtual_key: int, method: str = "sendinput_scan") -> bool:
+        """Hold one keyboard key safely only while the game is foreground."""
+        with self._lock:
+            if self.emergency_stopped or not self.target_is_foreground:
+                self.last_result = "自动跑图：急停或游戏未在前台，拒绝按下按键"
+                return False
+            if virtual_key in self._held_keys:
+                return True
+            hwnd = self._target_hwnd
+            user32 = self._user32()
+            if user32.IsIconic(hwnd):
+                self.last_result = "自动跑图：游戏已最小化，拒绝按下按键"
+                return False
+            if method == "postmessage":
+                scan_code = int(user32.MapVirtualKeyW(virtual_key, self.MAPVK_VK_TO_VSC))
+                down_lparam = 1 | (scan_code << 16)
+                sent = bool(user32.PostMessageW(hwnd, self.WM_KEYDOWN, virtual_key, down_lparam))
+            else:
+                key_input = self._make_key_input(virtual_key, False, self._input_mode(method))
+                if key_input is None:
+                    self.last_result = f"自动跑图：未找到按键扫描码 0x{virtual_key:02X}"
+                    return False
+                sent = self._send_inputs((_Input * 1)(key_input)) == 1
+            if sent:
+                self._held_keys[virtual_key] = (method, _hwnd_value(hwnd))
+            self.last_result = f"自动跑图按键按下 0x{virtual_key:02X}：{'成功' if sent else '失败'}"
+            return sent
+
+    def key_up(self, virtual_key: int) -> bool:
+        """Release a held key even after focus loss, emergency stop or HWND change."""
+        with self._lock:
+            held = self._held_keys.get(virtual_key)
+            if held is None:
+                return True
+            method, hwnd_val = held
+            if method == "postmessage":
+                user32 = self._user32()
+                hwnd = wintypes.HWND(hwnd_val)
+                if not user32.IsWindow(hwnd):
+                    sent = True
+                else:
+                    scan_code = int(user32.MapVirtualKeyW(virtual_key, self.MAPVK_VK_TO_VSC))
+                    up_lparam = 1 | (scan_code << 16) | (1 << 30) | (1 << 31)
+                    sent = bool(user32.PostMessageW(hwnd, self.WM_KEYUP, virtual_key, up_lparam))
+            else:
+                key_input = self._make_key_input(virtual_key, True, self._input_mode(method))
+                if key_input is None:
+                    sent = False
+                else:
+                    sent = self._send_inputs((_Input * 1)(key_input)) == 1
+            if sent:
+                self._held_keys.pop(virtual_key, None)
+            self.last_result = f"自动跑图按键释放 0x{virtual_key:02X}：{'成功' if sent else '失败'}"
+            return sent
+
+    def set_held_keys(
+        self,
+        desired_vks: set[int] | frozenset[int],
+        method: str = "sendinput_scan",
+    ) -> bool:
+        """Synchronize currently held movement keys with the desired set."""
+        with self._lock:
+            desired = set(desired_vks)
+            ok = True
+            for vk in list(self._held_keys):
+                if vk not in desired:
+                    ok = self.key_up(vk) and ok
+            for vk in desired:
+                if vk not in self._held_keys:
+                    ok = self.key_down(vk, method=method) and ok
+            return ok
+
+    def right_down(self, method: str = "sendinput_scan") -> bool:
+        """Hold right mouse button (sprint) only while the game is foreground."""
+        with self._lock:
+            if self.emergency_stopped or not self.target_is_foreground:
+                self.last_result = "自动跑图：急停或游戏未在前台，拒绝按下右键"
+                return False
+            if self.right_button_held:
+                return True
+            hwnd = self._target_hwnd
+            user32 = self._user32()
+            if user32.IsIconic(hwnd):
+                self.last_result = "自动跑图：游戏已最小化，拒绝按下右键"
+                return False
+            lparam = 0
+            if method == "postmessage":
+                point = _Point()
+                if user32.GetCursorPos(ctypes.byref(point)):
+                    user32.ScreenToClient(hwnd, ctypes.byref(point))
+                lparam = ((int(point.y) & 0xFFFF) << 16) | (int(point.x) & 0xFFFF)
+                sent = bool(user32.PostMessageW(hwnd, self.WM_RBUTTONDOWN, self.MK_RBUTTON, lparam))
+            else:
+                sent = self._send_mouse_flag(self.MOUSEEVENTF_RIGHTDOWN)
+            if sent:
+                self._held_right_mouse = (method, hwnd, lparam)
+            self.last_result = f"自动跑图右键按下：{'成功' if sent else '失败'}"
+            return sent
+
+    def right_up(self) -> bool:
+        """Release right mouse button even after focus loss or emergency stop."""
+        with self._lock:
+            held = getattr(self, "_held_right_mouse", None)
+            if held is None:
+                return True
+            method, hwnd, lparam = held
+            if method == "postmessage":
+                user32 = self._user32()
+                sent = (
+                    not user32.IsWindow(hwnd)
+                    or bool(user32.PostMessageW(hwnd, self.WM_RBUTTONUP, 0, lparam))
+                )
+            else:
+                sent = self._send_mouse_flag(self.MOUSEEVENTF_RIGHTUP)
+            if sent:
+                self._held_right_mouse = None
+            self.last_result = f"自动跑图右键释放：{'成功' if sent else '失败'}"
+            return sent
+
+    def tap_key(
+        self,
+        virtual_key: int,
+        method: str = "sendinput_scan",
+        hold_seconds: float = 0.04,
+    ) -> bool:
+        """Send a single key press and release without modifying _held_keys."""
+        with self._lock:
+            if self.emergency_stopped or not self.target_is_foreground:
+                self.last_result = "自动跑图：急停或游戏未在前台，拒绝点按按键"
+                return False
+            hwnd = self._target_hwnd
+            user32 = self._user32()
+            if user32.IsIconic(hwnd):
+                self.last_result = "自动跑图：游戏已最小化，拒绝点按按键"
+                return False
+            if method == "postmessage":
+                scan_code = int(user32.MapVirtualKeyW(virtual_key, self.MAPVK_VK_TO_VSC))
+                down_lparam = 1 | (scan_code << 16)
+                up_lparam = down_lparam | (1 << 30) | (1 << 31)
+                down_sent = bool(user32.PostMessageW(hwnd, self.WM_KEYDOWN, virtual_key, down_lparam))
+                if not down_sent:
+                    self.last_result = f"自动跑图点按按键 0x{virtual_key:02X}：失败"
+                    return False
+                if hold_seconds > 0:
+                    time.sleep(hold_seconds)
+                up_sent = bool(user32.PostMessageW(hwnd, self.WM_KEYUP, virtual_key, up_lparam))
+                sent = down_sent and up_sent
+            else:
+                mode = self._input_mode(method)
+                key_down = self._make_key_input(virtual_key, False, mode)
+                key_up = self._make_key_input(virtual_key, True, mode)
+                if key_down is None or key_up is None:
+                    self.last_result = f"自动跑图：未找到按键扫描码 0x{virtual_key:02X}"
+                    return False
+                down_sent = self._send_inputs((_Input * 1)(key_down)) == 1
+                if not down_sent:
+                    self.last_result = f"自动跑图点按按键 0x{virtual_key:02X}：失败"
+                    return False
+                if hold_seconds > 0:
+                    time.sleep(hold_seconds)
+                up_sent = self._send_inputs((_Input * 1)(key_up)) == 1
+                sent = down_sent and up_sent
+            self.last_result = f"自动跑图点按按键 0x{virtual_key:02X}：{'成功' if sent else '失败'}"
+            return sent
+
+    def move_mouse_relative(self, dx: int, dy: int = 0) -> bool:
+        """Send a relative mouse movement for camera yaw while foreground."""
+        with self._lock:
+            dx_int = int(dx)
+            dy_int = int(dy)
+            if dx_int == 0 and dy_int == 0:
+                return True
+            if self.emergency_stopped or not self.target_is_foreground:
+                self.last_result = "自动跑图：急停或游戏未在前台，拒绝转向"
+                return False
+            hwnd = self._target_hwnd
+            if self._user32().IsIconic(hwnd):
+                self.last_result = "自动跑图：游戏已最小化，拒绝转向"
+                return False
+            max_abs = max(abs(dx_int), abs(dy_int))
+            if max_abs <= 30:
+                event = (_Input * 1)(_Input(type=self.INPUT_MOUSE, u=_InputUnion()))
+                event[0].mi.dx = dx_int
+                event[0].mi.dy = dy_int
+                event[0].mi.dwFlags = self.MOUSEEVENTF_MOVE
+                sent = self._send_inputs(event) == 1
+            else:
+                steps = min(8, (max_abs + 29) // 30)
+                rem_x = dx_int
+                rem_y = dy_int
+                sent = True
+                for step_idx in range(steps):
+                    left = steps - step_idx
+                    step_x = int(round(rem_x / left)) if left > 1 else rem_x
+                    step_y = int(round(rem_y / left)) if left > 1 else rem_y
+                    rem_x -= step_x
+                    rem_y -= step_y
+                    event = (_Input * 1)(_Input(type=self.INPUT_MOUSE, u=_InputUnion()))
+                    event[0].mi.dx = step_x
+                    event[0].mi.dy = step_y
+                    event[0].mi.dwFlags = self.MOUSEEVENTF_MOVE
+                    if self._send_inputs(event) != 1:
+                        sent = False
+                        break
+                    if step_idx + 1 < steps:
+                        time.sleep(0.002)
+            self.last_result = f"自动跑图视角转向 dx={dx_int}: {'成功' if sent else '失败'}"
+            return sent
+
+    def release_movement_inputs(self) -> bool:
+        """Release all held movement keys and sprint mouse button."""
+        with self._lock:
+            ok = True
+            for vk in list(self._held_keys):
+                ok = self.key_up(vk) and ok
+            ok = self.right_up() and ok
+            return ok

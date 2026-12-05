@@ -417,6 +417,81 @@ class OnnxBiteDetector:
         self.last_timing = timing
         return detections, max((item[4] for item in detections), default=0.0)
 
+    def detect_multiclass(
+        self,
+        frame: np.ndarray,
+        class_ids_filter: set[int] | None = None,
+    ) -> list[tuple[int, int, int, int, int, float]]:
+        """Run multi-class YOLO detection and return (class_id, x1, y1, x2, y2, score)."""
+        if self.session is None or frame is None or frame.size == 0:
+            return []
+
+        image, gain, pad_x, pad_y = self._letterbox(frame)
+        tensor = cv2.dnn.blobFromImage(image, 1.0 / 255.0, swapRB=True, crop=False)
+        outputs = self.session.run(None, {self.input_name: tensor})
+        prediction = np.asarray(outputs[0])
+        if prediction.ndim == 3:
+            prediction = prediction[0]
+        if prediction.shape[0] < prediction.shape[1]:
+            prediction = prediction.transpose(1, 0)
+        if prediction.shape[1] < 5:
+            return []
+
+        boxes_xywh = prediction[:, :4]
+        class_scores = prediction[:, 4:]
+        class_ids = np.argmax(class_scores, axis=1)
+        scores = class_scores[np.arange(len(class_scores)), class_ids]
+        keep = scores >= self.confidence
+        if class_ids_filter is not None:
+            keep &= np.isin(class_ids, list(class_ids_filter))
+        if not np.any(keep):
+            return []
+
+        boxes_xywh = boxes_xywh[keep]
+        class_ids = class_ids[keep]
+        scores = scores[keep]
+
+        detections: list[tuple[int, int, int, int, int, float]] = []
+        for cls_id in np.unique(class_ids):
+            cls_mask = class_ids == cls_id
+            cls_boxes_xywh = boxes_xywh[cls_mask]
+            cls_scores = scores[cls_mask]
+            boxes: list[list[int]] = []
+            for cx, cy, width, height in cls_boxes_xywh:
+                x1 = (float(cx) - float(width) / 2 - pad_x) / gain
+                y1 = (float(cy) - float(height) / 2 - pad_y) / gain
+                x2 = (float(cx) + float(width) / 2 - pad_x) / gain
+                y2 = (float(cy) + float(height) / 2 - pad_y) / gain
+                boxes.append(
+                    [
+                        max(0, round(x1)),
+                        max(0, round(y1)),
+                        max(1, round(x2 - x1)),
+                        max(1, round(y2 - y1)),
+                    ]
+                )
+            selected = cv2.dnn.NMSBoxes(
+                boxes,
+                [float(s) for s in cls_scores],
+                self.confidence,
+                0.55,
+            )
+            for raw_index in selected:
+                index = int(np.asarray(raw_index).reshape(-1)[0])
+                x, y, width, height = boxes[index]
+                detections.append(
+                    (
+                        int(cls_id),
+                        x,
+                        y,
+                        min(frame.shape[1], x + width),
+                        min(frame.shape[0], y + height),
+                        float(cls_scores[index]),
+                    )
+                )
+        detections.sort(key=lambda item: item[5], reverse=True)
+        return detections[:8]
+
     def _letterbox(
         self,
         frame: np.ndarray,

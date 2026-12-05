@@ -1,8 +1,10 @@
 # Local Python/runtime environments
 tools/
 .venv/
+.venv_train/
 venv/
 dist/
+dist_v*/
 build/
 .codegraph/
 __pycache__/

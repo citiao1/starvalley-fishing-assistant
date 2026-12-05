@@ -69,7 +69,12 @@ $pyinstallerArgs = @(
     "--collect-all", "dxcam",
     "--collect-all", "windows_capture",
     "--collect-submodules", "winrt",
-    "--add-data", "models\best_448x768.onnx;models",
+    "--add-data", "models\best_448x768.onnx;models"
+)
+if (Test-Path -LiteralPath (Join-Path $root "models\patrol_landmarks.onnx")) {
+    $pyinstallerArgs += @("--add-data", "models\patrol_landmarks.onnx;models")
+}
+$pyinstallerArgs += @(
     "--hidden-import", "PySide6.QtCore",
     "--hidden-import", "PySide6.QtGui",
     "--hidden-import", "PySide6.QtWidgets",
